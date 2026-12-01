@@ -74,7 +74,7 @@ impl PaymentBuilder {
     }
 
     /// Deprecated name for [`PaymentBuilder::set_brand`]. It writes `brand`.
-    #[deprecated(since = "4.4.0", note = "Use set_brand")]
+    #[deprecated(since = "4.5.0", note = "Use set_brand")]
     pub fn set_child_platform(
         self,
         name: impl Into<String>,
