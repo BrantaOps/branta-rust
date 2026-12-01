@@ -12,7 +12,7 @@ use indexmap::IndexMap;
 use percent_encoding::utf8_percent_encode;
 use uuid::Uuid;
 
-use crate::enums::{is_secret_key_address_type, DestinationType, VerifyStatus};
+use crate::enums::{is_secret_key_address_type, is_solana_type, DestinationType, VerifyStatus};
 use crate::error::BrantaError;
 use crate::extensions::{derived_key_type, to_normalized_hash, to_url_fragment};
 use crate::models::{AddPaymentResult, Destination, Payment, VerifyResult};
@@ -29,7 +29,12 @@ enum LookupFail {
     Other(BrantaError),
 }
 
-fn addresses_match(a: &str, b: &str) -> bool {
+fn addresses_match(a: &str, b: &str, case_sensitive: bool) -> bool {
+    // Solana addresses are base58, so compare them exactly. Skip the bech32 and 0x folds:
+    // a base58 address can begin with "bc1".
+    if case_sensitive {
+        return a == b;
+    }
     fn is_bech32(value: &str) -> bool {
         let lower = value.to_ascii_lowercase();
         lower.starts_with("bc1") || lower.starts_with("tb1") || lower.starts_with("bcrt1")
@@ -53,7 +58,7 @@ fn uniform_on_chain_address(parser: &QrParser) -> Result<Option<String>, LookupF
     let Some(first) = addresses.next() else {
         return Ok(None);
     };
-    if addresses.any(|destination| !addresses_match(&first.value, &destination.value)) {
+    if addresses.any(|destination| !addresses_match(&first.value, &destination.value, false)) {
         return Err(LookupFail::Tampered);
     }
     Ok(Some(first.value.clone()))
@@ -454,9 +459,9 @@ impl BrantaService {
             };
             decrypted_expected_rail = true;
             // Match-if-any within the family: a sibling rail with a different address stays encrypted.
-            if expected_on_chain_address
-                .is_some_and(|expected| !addresses_match(&plaintext, expected))
-            {
+            if expected_on_chain_address.is_some_and(|expected| {
+                !addresses_match(&plaintext, expected, is_solana_type(dest_type))
+            }) {
                 continue;
             }
             if expected_on_chain_address.is_some() {
@@ -633,7 +638,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::super::encryption::encrypt;
-    use crate::enums::{EvmTokenRail, EVM_TOKEN_RAILS};
+    use crate::enums::{EvmTokenRail, SolanaTokenRail, EVM_TOKEN_RAILS, SOLANA_TOKEN_RAILS};
 
     const ADDRESS: &str = "bc1qmerchant";
     const SECRET: &str = "branta-secret";
@@ -642,6 +647,9 @@ mod tests {
     const DEPOSIT: &str = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
     const SIBLING_DEPOSIT: &str = "0x2222222222222222222222222222222222222222";
     const SWAPPED_DEPOSIT: &str = "0x1111111111111111111111111111111111111111";
+    const SOL_RECIPIENT: &str = "H7yyW3Sf7DMRwpovc3DaAsJrkrZ7qxthwdxi45V1EgvA";
+    const SOL_SWAPPED: &str = "DcMXDhhFJnoutz8oisA9XKUZRAarDVDqtpGjAcjxcQYL";
+    const SOL_BC1_RECIPIENT: &str = "bc1Q7xqzJ8nVdh2YtqkRw3PfLmTs6BaUe9GcXz";
 
     struct ScriptedClient {
         payments: Mutex<Result<Vec<Payment>, bool>>,
@@ -810,6 +818,26 @@ mod tests {
         format!(
             "ethereum:{}@{}/transfer?address={address}&uint256=50000000&branta_id={encrypted}&branta_secret={secret}",
             rail.contract, rail.chain_id
+        )
+    }
+
+    fn solana_rail(destination_type: DestinationType) -> &'static SolanaTokenRail {
+        SOLANA_TOKEN_RAILS
+            .iter()
+            .find(|rail| rail.destination_type == destination_type)
+            .unwrap()
+    }
+
+    /// Solana Pay transfer URI for `destination_type` with the branta params.
+    fn solana_uri(
+        destination_type: DestinationType,
+        recipient: &str,
+        encrypted: &str,
+        secret: &str,
+    ) -> String {
+        format!(
+            "solana:{recipient}?spl-token={}&amount=1&branta_id={encrypted}&branta_secret={secret}",
+            solana_rail(destination_type).mint
         )
     }
 
@@ -1335,6 +1363,237 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_solana_rail_matches_and_sets_matched_destinations() {
+        for rail in SOLANA_TOKEN_RAILS {
+            let t = rail.destination_type;
+            let (payment, cipher) = payment_of(&[(t, SOL_RECIPIENT)]);
+            let result =
+                verify_transfer(payment, &solana_uri(t, SOL_RECIPIENT, &cipher[0], SECRET)).await;
+            assert_eq!(result.status, VerifyStatus::Match, "{t:?}");
+            assert_eq!(result.matched_destinations.len(), 1, "{t:?}");
+            assert_eq!(result.matched_destinations[0].r#type, Some(t));
+            assert_eq!(result.matched_destinations[0].value, SOL_RECIPIENT);
+            assert!(result.verify_url.contains("#k-zk-0="), "{t:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn solana_amount_is_not_bound() {
+        let t = DestinationType::UsdcSolana;
+        for amount in ["1", "0.000001", "999999999999999999999"] {
+            let (payment, cipher) = payment_of(&[(t, SOL_RECIPIENT)]);
+            let qr = format!(
+                "solana:{SOL_RECIPIENT}?spl-token={}&amount={amount}&branta_id={}&branta_secret={SECRET}",
+                solana_rail(t).mint,
+                cipher[0]
+            );
+            let result = verify_transfer(payment, &qr).await;
+            assert_eq!(result.status, VerifyStatus::Match, "{amount}");
+            assert_eq!(result.matched_destinations.len(), 1, "{amount}");
+            assert_eq!(result.matched_destinations[0].value, SOL_RECIPIENT);
+        }
+    }
+
+    #[tokio::test]
+    async fn solana_scheme_and_keys_match_case_insensitively() {
+        let t = DestinationType::UsdtSolana;
+        let (payment, cipher) = payment_of(&[(t, SOL_RECIPIENT)]);
+        let qr = format!(
+            "SOLANA:{SOL_RECIPIENT}?SPL-TOKEN={}&Amount=1&Branta_Id={}&BRANTA_SECRET={SECRET}",
+            solana_rail(t).mint,
+            cipher[0]
+        );
+        let result = verify_transfer(payment, &qr).await;
+        assert_eq!(result.status, VerifyStatus::Match);
+        assert_eq!(result.matched_destinations[0].r#type, Some(t));
+    }
+
+    #[tokio::test]
+    async fn solana_swapped_recipient_is_tampered() {
+        for rail in SOLANA_TOKEN_RAILS {
+            let t = rail.destination_type;
+            let (payment, cipher) = payment_of(&[(t, SOL_RECIPIENT)]);
+            let result =
+                verify_transfer(payment, &solana_uri(t, SOL_SWAPPED, &cipher[0], SECRET)).await;
+            assert_eq!(result.status, VerifyStatus::Tampered, "{t:?}");
+            assert!(result.payments.is_empty());
+            assert!(result.matched_destinations.is_empty());
+            assert!(!result.verify_url.contains('#'));
+        }
+    }
+
+    #[tokio::test]
+    async fn solana_case_differing_recipient_is_tampered() {
+        for rail in SOLANA_TOKEN_RAILS {
+            let t = rail.destination_type;
+            // Uppercasing would add base58-invalid `O` / `I`, so flip a single letter instead.
+            for scanned in [
+                SOL_RECIPIENT.to_ascii_lowercase(),
+                SOL_RECIPIENT.replacen('H', "h", 1),
+            ] {
+                assert_ne!(scanned, SOL_RECIPIENT);
+                let (payment, cipher) = payment_of(&[(t, SOL_RECIPIENT)]);
+                let result =
+                    verify_transfer(payment, &solana_uri(t, &scanned, &cipher[0], SECRET)).await;
+                assert_eq!(result.status, VerifyStatus::Tampered, "{t:?} {scanned}");
+                assert!(result.matched_destinations.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn solana_recipient_starting_with_bc1_is_compared_exactly() {
+        let t = DestinationType::UsdcSolana;
+        let (payment, cipher) = payment_of(&[(t, SOL_BC1_RECIPIENT)]);
+        let result = verify_transfer(
+            payment.clone(),
+            &solana_uri(t, SOL_BC1_RECIPIENT, &cipher[0], SECRET),
+        )
+        .await;
+        assert_eq!(result.status, VerifyStatus::Match);
+        assert_eq!(result.matched_destinations[0].value, SOL_BC1_RECIPIENT);
+
+        // The bech32 case-fold must not apply: Q -> q is a different address.
+        let lowered = SOL_BC1_RECIPIENT.replacen('Q', "q", 1);
+        assert_ne!(lowered, SOL_BC1_RECIPIENT);
+        let result = verify_transfer(payment, &solana_uri(t, &lowered, &cipher[0], SECRET)).await;
+        assert_eq!(result.status, VerifyStatus::Tampered);
+        assert!(result.matched_destinations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn solana_scan_against_another_rails_payment_is_unknown() {
+        // A USDC mint scan against a USDT-only payment.
+        let (payment, cipher) = payment_of(&[(DestinationType::UsdtSolana, SOL_RECIPIENT)]);
+        let qr = solana_uri(
+            DestinationType::UsdcSolana,
+            SOL_RECIPIENT,
+            &cipher[0],
+            SECRET,
+        );
+        let result = verify_transfer(payment, &qr).await;
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert!(result.payments.is_empty());
+        assert!(result.matched_destinations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn solana_scan_does_not_decrypt_an_evm_rail() {
+        let (payment, cipher) = payment_of(&[(DestinationType::UsdcBase, SOL_RECIPIENT)]);
+        let qr = solana_uri(
+            DestinationType::UsdcSolana,
+            SOL_RECIPIENT,
+            &cipher[0],
+            SECRET,
+        );
+        let result = verify_transfer(payment, &qr).await;
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert!(result.matched_destinations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dual_solana_payment_binds_only_the_scanned_rail() {
+        let usdt = DestinationType::UsdtSolana;
+        let usdc = DestinationType::UsdcSolana;
+        let (payment, cipher) = payment_of(&[(usdt, SOL_RECIPIENT), (usdc, SOL_RECIPIENT)]);
+        let usdc_cipher = payment.destinations[1].value.clone();
+        let result = verify_transfer(
+            payment,
+            &solana_uri(usdt, SOL_RECIPIENT, &cipher[0], SECRET),
+        )
+        .await;
+        assert_eq!(result.status, VerifyStatus::Match);
+        assert_eq!(result.matched_destinations.len(), 1);
+        assert_eq!(result.matched_destinations[0].r#type, Some(usdt));
+        let dests = &result.payments[0].destinations;
+        assert!(!dests[0].is_encrypted);
+        assert_eq!(dests[0].value, SOL_RECIPIENT);
+        assert!(dests[1].is_encrypted);
+        assert_eq!(dests[1].value, usdc_cipher);
+    }
+
+    #[tokio::test]
+    async fn solana_scan_leaves_a_bitcoin_sibling_encrypted() {
+        let t = DestinationType::UsdcSolana;
+        let (mut payment, cipher) = payment_of(&[(t, SOL_RECIPIENT)]);
+        payment
+            .destinations
+            .insert(0, encrypted_bitcoin(ADDRESS, SECRET, "zk-btc"));
+        let result =
+            verify_transfer(payment, &solana_uri(t, SOL_RECIPIENT, &cipher[0], SECRET)).await;
+        assert_eq!(result.status, VerifyStatus::Match);
+        let dests = &result.payments[0].destinations;
+        assert!(dests[0].is_encrypted);
+        assert!(!dests[1].is_encrypted);
+        assert_eq!(result.matched_destinations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn solana_without_branta_params_is_unknown_without_a_lookup() {
+        for rail in SOLANA_TOKEN_RAILS {
+            let qr = format!("solana:{SOL_RECIPIENT}?spl-token={}&amount=1", rail.mint);
+            let result = service(ScriptedClient::incomplete())
+                .verify(&qr, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                result.status,
+                VerifyStatus::Unknown,
+                "{:?}",
+                rail.destination_type
+            );
+            assert!(!result.verify_url.contains('#'));
+        }
+    }
+
+    #[tokio::test]
+    async fn solana_forms_that_do_not_bind_are_unknown_without_a_lookup() {
+        let usdc = solana_rail(DestinationType::UsdcSolana).mint;
+        let tail = format!("branta_id=abc&branta_secret={SECRET}");
+        let inputs = [
+            // Native SOL, an unlisted mint, and re-cased mints.
+            format!("solana:{SOL_RECIPIENT}?amount=1&{tail}"),
+            format!("solana:{SOL_RECIPIENT}?spl-token=So11111111111111111111111111111111111111112&{tail}"),
+            format!("solana:{SOL_RECIPIENT}?spl-token={}&{tail}", usdc.to_ascii_lowercase()),
+            format!("solana:{SOL_RECIPIENT}?spl-token={}&{tail}", usdc.to_ascii_uppercase()),
+            // Transaction request.
+            format!("solana:https://example.com/pay?spl-token={usdc}&{tail}"),
+            // Recipient forms that do not bind.
+            format!("solana:?spl-token={usdc}&{tail}"),
+            format!("solana:/{SOL_RECIPIENT}?spl-token={usdc}&{tail}"),
+            format!("solana://{SOL_RECIPIENT}?spl-token={usdc}&{tail}"),
+            format!("solana:{}?spl-token={usdc}&{tail}", &SOL_RECIPIENT[..31]),
+            format!("solana:{}0?spl-token={usdc}&{tail}", &SOL_RECIPIENT[1..]),
+            format!("solana:%48{}?spl-token={usdc}&{tail}", &SOL_RECIPIENT[1..]),
+            // Wrong scheme and a query after the fragment.
+            format!("sol:{SOL_RECIPIENT}?spl-token={usdc}&{tail}"),
+            format!("solana:{SOL_RECIPIENT}#x?spl-token={usdc}&{tail}"),
+            "solana://[bad/transfer".to_string(),
+        ];
+        for qr in inputs {
+            let result = service(ScriptedClient::incomplete())
+                .verify(&qr, None)
+                .await
+                .unwrap();
+            assert_eq!(result.status, VerifyStatus::Unknown, "{qr}");
+            assert!(result.payments.is_empty(), "{qr}");
+            assert!(!result.verify_url.contains('#'), "{qr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_solana_addresses_are_unknown_without_a_lookup() {
+        for address in [SOL_RECIPIENT, SOL_SWAPPED, SOL_BC1_RECIPIENT] {
+            let result = service(ScriptedClient::incomplete())
+                .verify(address, None)
+                .await
+                .unwrap();
+            assert_eq!(result.status, VerifyStatus::Unknown, "{address}");
+            assert!(!result.verify_url.contains('#'));
+        }
+    }
+
+    #[tokio::test]
     async fn wrong_secret_is_unknown() {
         let t = DestinationType::UsdcArbitrum;
         let (payment, cipher) = payment_of(&[(t, DEPOSIT)]);
@@ -1466,6 +1725,27 @@ mod tests {
             assert_eq!(
                 crate::v2::encryption::decrypt(&posted.value, "polygon-secret").unwrap(),
                 DEPOSIT,
+                "{t:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn add_payment_encrypts_every_solana_rail() {
+        for rail in SOLANA_TOKEN_RAILS {
+            let t = rail.destination_type;
+            let svc = service_with_secret(ScriptedClient::capture(), Box::new(PolygonSecret));
+            let caller = crate::PaymentBuilder::new()
+                .add_destination(SOL_RECIPIENT, Some(t))
+                .build();
+            let result = svc.add_payment(&caller, None).await.unwrap();
+            assert_eq!(caller.destinations[0].value, SOL_RECIPIENT, "{t:?}");
+            let posted = &result.payment.destinations[0];
+            assert_eq!(posted.r#type, Some(t));
+            assert_ne!(posted.value, SOL_RECIPIENT);
+            assert_eq!(
+                crate::v2::encryption::decrypt(&posted.value, "polygon-secret").unwrap(),
+                SOL_RECIPIENT,
                 "{t:?}"
             );
         }

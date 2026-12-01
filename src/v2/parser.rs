@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use percent_encoding::percent_decode_str;
 
-use crate::enums::{evm_token_type, DestinationType};
+use crate::enums::{evm_token_type, solana_token_type, DestinationType};
 use crate::extensions::{derived_key_type, is_ark, is_bolt11, is_silent_payment};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +23,7 @@ pub(crate) struct QrParser {
     pub has_unverifiable_instruction: bool,
     /// Destination types this scan may decrypt.
     /// ERC-681 sets one type from the chain id and token contract.
+    /// Solana Pay sets one type from the `spl-token` mint.
     /// Bitcoin sets `BitcoinAddress`.
     pub expected_secret_key_types: Vec<DestinationType>,
 }
@@ -48,8 +49,13 @@ impl QrParser {
         };
 
         let scheme_lower = scheme.to_ascii_lowercase();
-        if scheme_lower == "ethereum" {
-            let Some((destination_type, address)) = parse_erc681(&text) else {
+        if scheme_lower == "ethereum" || scheme_lower == "solana" {
+            let transfer = if scheme_lower == "ethereum" {
+                parse_erc681(&text)
+            } else {
+                parse_solana_pay(&text)
+            };
+            let Some((destination_type, address)) = transfer else {
                 parser.destinations.push(QrDestination {
                     value: text,
                     r#type: None,
@@ -281,6 +287,28 @@ fn parse_erc681(text: &str) -> Option<(DestinationType, String)> {
         return None;
     }
     Some((destination_type, address.clone()))
+}
+
+/// Base58 (no `0`, `O`, `I`, `l`), 32 to 44 characters.
+fn is_solana_address(value: &str) -> bool {
+    (32..=44).contains(&value.len())
+        && value.bytes().all(|b| {
+            matches!(b, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z')
+        })
+}
+
+/// Solana Pay transfer. The `spl-token` mint selects one destination type.
+/// The path is the recipient and nothing else: `solana:/<addr>` is not the documented shape,
+/// and a URL there is a transaction request.
+fn parse_solana_pay(text: &str) -> Option<(DestinationType, String)> {
+    let after = text.split_once(':').map(|(_, after)| after).unwrap_or("");
+    let recipient = after.split(['?', '#']).next().unwrap_or("");
+    if !is_solana_address(recipient) {
+        return None;
+    }
+    let query = parse_query(&extract_query(text));
+    let destination_type = solana_token_type(query.get("spl-token")?)?;
+    Some((destination_type, recipient.to_string()))
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -551,6 +579,228 @@ mod tests {
             assert!(parser.expected_secret_key_types.is_empty(), "{text}");
             assert_eq!(parser.on_chain_encryption_text, "", "{text}");
             assert!(!parser.destinations[0].secret_key, "{text}");
+        }
+    }
+
+    const SOLANA_USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+    const SOLANA_USDT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+    const RECIPIENT: &str = "DcMXDhhFJnoutz8oisA9XKUZRAarDVDqtpGjAcjxcQYL";
+
+    #[test]
+    fn solana_pay_transfer_binds_the_recipient_and_one_token() {
+        for (mint, expected) in [
+            (SOLANA_USDC, DestinationType::UsdcSolana),
+            (SOLANA_USDT, DestinationType::UsdtSolana),
+        ] {
+            let parser = QrParser::new(&format!(
+                "solana:{RECIPIENT}?spl-token={mint}&amount=1.5&branta_id=abc%2Bdef%3D&branta_secret=1234"
+            ));
+            assert_eq!(parser.destination(), Some(RECIPIENT), "{expected:?}");
+            assert_eq!(parser.destinations.len(), 1);
+            assert_eq!(parser.destinations[0].r#type, Some(expected));
+            assert!(parser.destinations[0].secret_key);
+            assert_eq!(parser.expected_secret_key_types, vec![expected]);
+            assert_eq!(parser.on_chain_encryption_text, "abc+def=");
+            assert_eq!(parser.on_chain_encryption_secret, "1234");
+            assert!(!parser.has_unverifiable_instruction);
+        }
+    }
+
+    #[test]
+    fn every_solana_rail_binds_the_recipient_and_one_type() {
+        for rail in crate::enums::SOLANA_TOKEN_RAILS {
+            let parser = QrParser::new(&format!(
+                "solana:{RECIPIENT}?spl-token={}&branta_id=a&branta_secret=b",
+                rail.mint
+            ));
+            let label = format!("{:?}", rail.destination_type);
+            assert_eq!(parser.destination(), Some(RECIPIENT), "{label}");
+            assert_eq!(
+                parser.destinations[0].r#type,
+                Some(rail.destination_type),
+                "{label}"
+            );
+            assert_eq!(
+                parser.expected_secret_key_types,
+                vec![rail.destination_type],
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn solana_scheme_and_query_keys_are_case_insensitive_but_values_keep_case() {
+        for text in [
+            format!("SOLANA:{RECIPIENT}?SPL-TOKEN={SOLANA_USDC}&Branta_Id=abc&BRANTA_SECRET=Ab1"),
+            format!("Solana:{RECIPIENT}?Spl-Token={SOLANA_USDC}&branta_id=abc&branta_secret=Ab1"),
+        ] {
+            let parser = QrParser::new(&text);
+            assert_eq!(parser.destination(), Some(RECIPIENT), "{text}");
+            assert_eq!(
+                parser.destinations[0].r#type,
+                Some(DestinationType::UsdcSolana),
+                "{text}"
+            );
+            assert_eq!(parser.on_chain_encryption_text, "abc", "{text}");
+            assert_eq!(parser.on_chain_encryption_secret, "Ab1", "{text}");
+        }
+    }
+
+    #[test]
+    fn solana_first_repeated_key_wins() {
+        let parser = QrParser::new(&format!(
+            "solana:{RECIPIENT}?spl-token={SOLANA_USDT}&spl-token={SOLANA_USDC}&branta_id=a&branta_id=b&branta_secret=s"
+        ));
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtSolana)
+        );
+        assert_eq!(parser.on_chain_encryption_text, "a");
+        // A repeated key keeps the first value even when the first is unlisted.
+        let unlisted_first = QrParser::new(&format!(
+            "solana:{RECIPIENT}?spl-token=nope&spl-token={SOLANA_USDC}&branta_id=a&branta_secret=s"
+        ));
+        assert!(unlisted_first.destinations[0].r#type.is_none());
+    }
+
+    #[test]
+    fn solana_amount_is_not_part_of_the_binding() {
+        for amount in ["1", "0.000001", "999999999999999999999"] {
+            let parser = QrParser::new(&format!(
+                "solana:{RECIPIENT}?spl-token={SOLANA_USDC}&amount={amount}&memo=hi&branta_id=a&branta_secret=b"
+            ));
+            assert_eq!(parser.destination(), Some(RECIPIENT), "{amount}");
+            assert_eq!(parser.destinations.len(), 1, "{amount}");
+            assert_eq!(
+                parser.destinations[0].r#type,
+                Some(DestinationType::UsdcSolana),
+                "{amount}"
+            );
+        }
+    }
+
+    #[test]
+    fn solana_params_in_the_fragment_are_not_read() {
+        let parser = QrParser::new(&format!(
+            "solana:{RECIPIENT}?spl-token={SOLANA_USDC}#&branta_id=abc&branta_secret=1234"
+        ));
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdcSolana)
+        );
+        assert_eq!(parser.on_chain_encryption_text, "");
+        // A fragment after the query is dropped.
+        let after = QrParser::new(&format!(
+            "solana:{RECIPIENT}?spl-token={SOLANA_USDC}&branta_id=a&branta_secret=b#x"
+        ));
+        assert_eq!(after.destination(), Some(RECIPIENT));
+        assert_eq!(after.on_chain_encryption_secret, "b");
+    }
+
+    #[test]
+    fn a_solana_query_after_a_fragment_is_not_read() {
+        let parser = QrParser::new(&format!(
+            "solana:{RECIPIENT}#frag?spl-token={SOLANA_USDC}&branta_id=a&branta_secret=b"
+        ));
+        assert!(parser.destinations[0].r#type.is_none());
+        assert_eq!(parser.on_chain_encryption_text, "");
+        assert!(parser.expected_secret_key_types.is_empty());
+    }
+
+    #[test]
+    fn solana_forms_that_do_not_bind() {
+        let tail = "branta_id=abc&branta_secret=1234";
+        let lower_usdt = SOLANA_USDT.to_ascii_lowercase();
+        let upper_usdt = SOLANA_USDT.to_ascii_uppercase();
+        let forms = [
+            // Native SOL: no spl-token.
+            format!("solana:{RECIPIENT}?amount=1&{tail}"),
+            format!("solana:{RECIPIENT}?{tail}"),
+            format!("solana:{RECIPIENT}&{tail}"),
+            // Empty, unlisted, or re-cased mint.
+            format!("solana:{RECIPIENT}?spl-token=&{tail}"),
+            format!(
+                "solana:{RECIPIENT}?spl-token=So11111111111111111111111111111111111111112&{tail}"
+            ),
+            format!("solana:{RECIPIENT}?spl-token={lower_usdt}&{tail}"),
+            format!("solana:{RECIPIENT}?spl-token={upper_usdt}&{tail}"),
+            // Transaction request.
+            format!("solana:https://example.com/pay?spl-token={SOLANA_USDT}&{tail}"),
+            // Missing, non-base58, or wrong-length recipient.
+            format!("solana:?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana:{}?spl-token={SOLANA_USDT}&{tail}", "1".repeat(31)),
+            format!("solana:{}?spl-token={SOLANA_USDT}&{tail}", "1".repeat(45)),
+            format!("solana:{}0?spl-token={SOLANA_USDT}&{tail}", &RECIPIENT[1..]),
+            format!("solana:{}O?spl-token={SOLANA_USDT}&{tail}", &RECIPIENT[1..]),
+            format!("solana:{}I?spl-token={SOLANA_USDT}&{tail}", &RECIPIENT[1..]),
+            format!("solana:{}l?spl-token={SOLANA_USDT}&{tail}", &RECIPIENT[1..]),
+            format!("solana:{RECIPIENT}\u{200b}?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana:{RECIPIENT} ?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana: {RECIPIENT}?spl-token={SOLANA_USDT}&{tail}"),
+            // The path is the recipient and nothing else.
+            format!("solana:/{RECIPIENT}?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana://{RECIPIENT}?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana:///{RECIPIENT}?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana:{RECIPIENT}/?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana:{RECIPIENT}/x?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana:{RECIPIENT}@x?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana:user@{RECIPIENT}?spl-token={SOLANA_USDT}&{tail}"),
+            // No percent-decoding of the path.
+            format!(
+                "solana:%44{}?spl-token={SOLANA_USDT}&{tail}",
+                &RECIPIENT[1..]
+            ),
+            // Wrong scheme.
+            format!("sol:{RECIPIENT}?spl-token={SOLANA_USDT}&{tail}"),
+            format!("solana{RECIPIENT}?spl-token={SOLANA_USDT}&{tail}"),
+        ];
+        for text in forms {
+            let parser = QrParser::new(&text);
+            assert!(parser.destinations[0].r#type.is_none(), "{text}");
+            assert!(parser.expected_secret_key_types.is_empty(), "{text}");
+            assert_eq!(parser.on_chain_encryption_text, "", "{text}");
+            assert_eq!(parser.on_chain_encryption_secret, "", "{text}");
+            assert!(!parser.destinations[0].secret_key, "{text}");
+            assert!(!parser.has_unverifiable_instruction, "{text}");
+        }
+    }
+
+    #[test]
+    fn solana_query_values_are_percent_decoded_but_the_path_is_not() {
+        let parser = QrParser::new(&format!(
+            "solana:{RECIPIENT}?spl-token=%45s9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB&branta_id=a&branta_secret=b"
+        ));
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtSolana)
+        );
+    }
+
+    #[test]
+    fn solana_recipient_length_bounds_are_32_to_44() {
+        for len in [32, 44] {
+            let recipient = "1".repeat(len);
+            let parser = QrParser::new(&format!(
+                "solana:{recipient}?spl-token={SOLANA_USDC}&branta_id=a&branta_secret=b"
+            ));
+            assert_eq!(parser.destination(), Some(recipient.as_str()), "{len}");
+        }
+    }
+
+    #[test]
+    fn unparseable_or_non_ascii_solana_input_is_an_untyped_destination() {
+        let parser = QrParser::new("solana://[bad/transfer");
+        assert_eq!(parser.destination(), Some("solana://[bad/transfer"));
+        assert!(parser.destinations[0].r#type.is_none());
+        for text in [
+            "solana:é?spl-token=é",
+            "solana:\u{1F600}#é?é",
+            "solana:é\u{1F600}é?spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+        ] {
+            assert!(
+                QrParser::new(text).destinations[0].r#type.is_none(),
+                "{text}"
+            );
         }
     }
 

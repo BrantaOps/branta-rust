@@ -184,6 +184,26 @@ async fn staging_example_qr_codes() {
             VerifyStatus::Tampered,
         ),
         (
+            "solana:H7yyW3Sf7DMRwpovc3DaAsJrkrZ7qxthwdxi45V1EgvA?spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&amount=1&branta_id=1hcPwW0XevzHtnYOhdFw0AHlAOAVq54M5XrasR5t1uMngeqvm9cX6LJ%2FOZMOAuj3mVQbJjByWAYk%2BpRj%2FGbL2oPUq1hBOaRx&branta_secret=18fc5035-d9ba-40b8-a488-91e57e30d6c8",
+            VerifyStatus::Match,
+        ),
+        (
+            "solana:DcMXDhhFJnoutz8oisA9XKUZRAarDVDqtpGjAcjxcQYL?spl-token=Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB&amount=1&branta_id=vk1kLGXiz5%2F%2BzcEW8m%2FFgYIwk3J8Sb33iip%2Bra2gAjMIubRpxO039LmRYVhxiTRsXOHFoWcNTNNEeKvAd4CHOPmF0Dxb9VOk&branta_secret=0dbbefdb-241a-465f-9292-9f6ff5373ca0",
+            VerifyStatus::Match,
+        ),
+        (
+            "solana:DcMXDhhFJnoutz8oisA9XKUZRAarDVDqtpGjAcjxcQYL?spl-token=EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v&amount=1&branta_id=1hcPwW0XevzHtnYOhdFw0AHlAOAVq54M5XrasR5t1uMngeqvm9cX6LJ%2FOZMOAuj3mVQbJjByWAYk%2BpRj%2FGbL2oPUq1hBOaRx&branta_secret=18fc5035-d9ba-40b8-a488-91e57e30d6c8",
+            VerifyStatus::Tampered,
+        ),
+        (
+            "solana:H7yyW3Sf7DMRwpovc3DaAsJrkrZ7qxthwdxi45V1EgvA?spl-token=Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB&amount=1&branta_id=vk1kLGXiz5%2F%2BzcEW8m%2FFgYIwk3J8Sb33iip%2Bra2gAjMIubRpxO039LmRYVhxiTRsXOHFoWcNTNNEeKvAd4CHOPmF0Dxb9VOk&branta_secret=0dbbefdb-241a-465f-9292-9f6ff5373ca0",
+            VerifyStatus::Tampered,
+        ),
+        (
+            "H7yyW3Sf7DMRwpovc3DaAsJrkrZ7qxthwdxi45V1EgvA",
+            VerifyStatus::Unknown,
+        ),
+        (
             "0x278297528c32eCa01295B0d2135984d3442ec963",
             VerifyStatus::Unknown,
         ),
@@ -267,6 +287,29 @@ const EVM_RAILS: [EvmRail; 10] = [
 const DEPOSIT: &str = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
 const SWAPPED_DEPOSIT: &str = "0x1111111111111111111111111111111111111111";
 
+/// One Solana Pay rail: the `spl-token` mint selects the destination type.
+struct SolanaRail {
+    name: &'static str,
+    destination_type: DestinationType,
+    mint: &'static str,
+}
+
+const SOLANA_RAILS: [SolanaRail; 2] = [
+    SolanaRail {
+        name: "usdc_solana",
+        destination_type: DestinationType::UsdcSolana,
+        mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    },
+    SolanaRail {
+        name: "usdt_solana",
+        destination_type: DestinationType::UsdtSolana,
+        mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+    },
+];
+
+const SOLANA_RECIPIENT: &str = "H7yyW3Sf7DMRwpovc3DaAsJrkrZ7qxthwdxi45V1EgvA";
+const SOLANA_SWAPPED: &str = "DcMXDhhFJnoutz8oisA9XKUZRAarDVDqtpGjAcjxcQYL";
+
 fn encoded(value: &str) -> String {
     utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
 }
@@ -276,6 +319,15 @@ fn transfer_uri(rail: &EvmRail, address: &str, encrypted: &str, secret: &str) ->
         "ethereum:{}@{}/transfer?address={address}&uint256=50000&branta_id={}&branta_secret={}",
         rail.contract,
         rail.chain_id,
+        encoded(encrypted),
+        encoded(secret),
+    )
+}
+
+fn solana_uri(rail: &SolanaRail, recipient: &str, encrypted: &str, secret: &str) -> String {
+    format!(
+        "solana:{recipient}?spl-token={}&amount=1&branta_id={}&branta_secret={}",
+        rail.mint,
         encoded(encrypted),
         encoded(secret),
     )
@@ -378,7 +430,75 @@ async fn staging_evm_round_trip() {
     }
 }
 
-/// Tron, TON, and Solana still encrypt on add_payment. They have no verify URI.
+/// Live staging add_payment then verify for every Solana Pay rail.
+#[tokio::test]
+async fn staging_solana_round_trip() {
+    if skip_write() {
+        return;
+    }
+    let svc = service(BrantaEnvironment::Staging);
+    for rail in &SOLANA_RAILS {
+        let added = svc
+            .add_payment(
+                &payment_for(&[(SOLANA_RECIPIENT, rail.destination_type)]),
+                None,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{} add_payment: {err}", rail.name));
+        let encrypted = &added.payment.destinations[0].value;
+        assert_eq!(
+            added.payment.destinations[0].r#type,
+            Some(rail.destination_type),
+            "{}",
+            rail.name
+        );
+
+        let matched = svc
+            .verify(
+                &solana_uri(rail, SOLANA_RECIPIENT, encrypted, &added.secret),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(matched.status, VerifyStatus::Match, "{}", rail.name);
+        assert_eq!(matched.matched_destinations.len(), 1, "{}", rail.name);
+        assert_eq!(
+            matched.matched_destinations[0].r#type,
+            Some(rail.destination_type),
+            "{}",
+            rail.name
+        );
+        assert_eq!(
+            matched.matched_destinations[0].value, SOLANA_RECIPIENT,
+            "{}",
+            rail.name
+        );
+
+        let tampered = svc
+            .verify(
+                &solana_uri(rail, SOLANA_SWAPPED, encrypted, &added.secret),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tampered.status, VerifyStatus::Tampered, "{}", rail.name);
+        assert!(!tampered.verify_url.contains('#'));
+
+        let no_branta = svc
+            .verify(
+                &format!("solana:{SOLANA_RECIPIENT}?spl-token={}&amount=1", rail.mint),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_branta.status, VerifyStatus::Unknown, "{}", rail.name);
+
+        let bare = svc.verify(SOLANA_RECIPIENT, None).await.unwrap();
+        assert_eq!(bare.status, VerifyStatus::Unknown, "{}", rail.name);
+    }
+}
+
+/// Tron and TON still encrypt on add_payment. They have no verify URI.
 #[tokio::test]
 async fn staging_post_only_rails_encrypt() {
     if skip_write() {
@@ -393,14 +513,6 @@ async fn staging_post_only_rails_encrypt() {
         (
             DestinationType::UsdtTon,
             "EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by",
-        ),
-        (
-            DestinationType::UsdtSolana,
-            "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
-        ),
-        (
-            DestinationType::UsdcSolana,
-            "7EqQdEULxWcraVx3mXKFjc84LhCkMGZCkRuDofycyinf",
         ),
     ];
     for (destination_type, address) in cases {
@@ -497,6 +609,42 @@ async fn staging_live_combos() {
                     &cipher_of(rail.destination_type),
                     &added.secret,
                 ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status, VerifyStatus::Match, "{}", rail.name);
+        assert_eq!(result.matched_destinations.len(), 1, "{}", rail.name);
+        assert_eq!(
+            result.matched_destinations[0].r#type,
+            Some(rail.destination_type),
+            "{}",
+            rail.name
+        );
+    }
+
+    // Solana USDT and USDC on the same recipient: each scan binds only its own token.
+    let added = svc
+        .add_payment(
+            &payment_for(&[
+                (SOLANA_RECIPIENT, DestinationType::UsdtSolana),
+                (SOLANA_RECIPIENT, DestinationType::UsdcSolana),
+            ]),
+            None,
+        )
+        .await
+        .unwrap();
+    for rail in &SOLANA_RAILS {
+        let cipher = added
+            .payment
+            .destinations
+            .iter()
+            .find(|d| d.r#type == Some(rail.destination_type))
+            .map(|d| d.value.clone())
+            .unwrap();
+        let result = svc
+            .verify(
+                &solana_uri(rail, SOLANA_RECIPIENT, &cipher, &added.secret),
                 None,
             )
             .await
