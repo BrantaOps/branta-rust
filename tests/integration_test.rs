@@ -310,6 +310,11 @@ const SOLANA_RAILS: [SolanaRail; 2] = [
 const SOLANA_RECIPIENT: &str = "H7yyW3Sf7DMRwpovc3DaAsJrkrZ7qxthwdxi45V1EgvA";
 const SOLANA_SWAPPED: &str = "DcMXDhhFJnoutz8oisA9XKUZRAarDVDqtpGjAcjxcQYL";
 
+/// The `tron:` rail: the `token` contract selects the destination type.
+const TRON_CONTRACT: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+const TRON_RECIPIENT: &str = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb";
+const TRON_SWAPPED: &str = "TD5gsCwxykWsLN9aPrq2TAfNjByuZKYp4E";
+
 fn encoded(value: &str) -> String {
     utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
 }
@@ -328,6 +333,14 @@ fn solana_uri(rail: &SolanaRail, recipient: &str, encrypted: &str, secret: &str)
     format!(
         "solana:{recipient}?spl-token={}&amount=1&branta_id={}&branta_secret={}",
         rail.mint,
+        encoded(encrypted),
+        encoded(secret),
+    )
+}
+
+fn tron_uri(recipient: &str, encrypted: &str, secret: &str) -> String {
+    format!(
+        "tron:{recipient}?token={TRON_CONTRACT}&branta_id={}&branta_secret={}",
         encoded(encrypted),
         encoded(secret),
     )
@@ -498,23 +511,83 @@ async fn staging_solana_round_trip() {
     }
 }
 
-/// Tron and TON still encrypt on add_payment. They have no verify URI.
+/// Live staging add_payment then verify for the `tron:` rail.
+#[tokio::test]
+async fn staging_tron_round_trip() {
+    if skip_write() {
+        return;
+    }
+    let svc = service(BrantaEnvironment::Staging);
+    let added = svc
+        .add_payment(
+            &payment_for(&[(TRON_RECIPIENT, DestinationType::UsdtTron)]),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("usdt_tron add_payment: {err}"));
+    let encrypted = &added.payment.destinations[0].value;
+    assert_eq!(
+        added.payment.destinations[0].r#type,
+        Some(DestinationType::UsdtTron)
+    );
+    assert_ne!(encrypted, TRON_RECIPIENT);
+
+    let matched = svc
+        .verify(&tron_uri(TRON_RECIPIENT, encrypted, &added.secret), None)
+        .await
+        .unwrap();
+    assert_eq!(matched.status, VerifyStatus::Match);
+    assert_eq!(matched.matched_destinations.len(), 1);
+    assert_eq!(
+        matched.matched_destinations[0].r#type,
+        Some(DestinationType::UsdtTron)
+    );
+    assert_eq!(matched.matched_destinations[0].value, TRON_RECIPIENT);
+
+    let tampered = svc
+        .verify(&tron_uri(TRON_SWAPPED, encrypted, &added.secret), None)
+        .await
+        .unwrap();
+    assert_eq!(tampered.status, VerifyStatus::Tampered);
+    assert!(!tampered.verify_url.contains('#'));
+
+    let no_branta = svc
+        .verify(
+            &format!("tron:{TRON_RECIPIENT}?token={TRON_CONTRACT}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_branta.status, VerifyStatus::Unknown);
+
+    let no_token = svc
+        .verify(
+            &format!(
+                "tron:{TRON_RECIPIENT}?branta_id={}&branta_secret={}",
+                encoded(encrypted),
+                encoded(&added.secret)
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_token.status, VerifyStatus::Unknown);
+
+    let bare = svc.verify(TRON_RECIPIENT, None).await.unwrap();
+    assert_eq!(bare.status, VerifyStatus::Unknown);
+}
+
+/// TON still encrypts on add_payment. It has no verify URI.
 #[tokio::test]
 async fn staging_post_only_rails_encrypt() {
     if skip_write() {
         return;
     }
     let svc = service(BrantaEnvironment::Staging);
-    let cases = [
-        (
-            DestinationType::UsdtTron,
-            "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb",
-        ),
-        (
-            DestinationType::UsdtTon,
-            "EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by",
-        ),
-    ];
+    let cases = [(
+        DestinationType::UsdtTon,
+        "EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by",
+    )];
     for (destination_type, address) in cases {
         let added = svc
             .add_payment(&payment_for(&[(address, destination_type)]), None)

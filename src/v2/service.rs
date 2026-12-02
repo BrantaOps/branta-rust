@@ -12,7 +12,9 @@ use indexmap::IndexMap;
 use percent_encoding::utf8_percent_encode;
 use uuid::Uuid;
 
-use crate::enums::{is_secret_key_address_type, is_solana_type, DestinationType, VerifyStatus};
+use crate::enums::{
+    is_secret_key_address_type, is_solana_type, is_tron_type, DestinationType, VerifyStatus,
+};
 use crate::error::BrantaError;
 use crate::extensions::{derived_key_type, to_normalized_hash, to_url_fragment};
 use crate::models::{AddPaymentResult, Destination, Payment, VerifyResult};
@@ -30,7 +32,7 @@ enum LookupFail {
 }
 
 fn addresses_match(a: &str, b: &str, case_sensitive: bool) -> bool {
-    // Solana addresses are base58, so compare them exactly. Skip the bech32 and 0x folds:
+    // Solana and Tron addresses are base58, so compare them exactly. Skip the bech32 and 0x folds:
     // a base58 address can begin with "bc1".
     if case_sensitive {
         return a == b;
@@ -460,7 +462,11 @@ impl BrantaService {
             decrypted_expected_rail = true;
             // Match-if-any within the family: a sibling rail with a different address stays encrypted.
             if expected_on_chain_address.is_some_and(|expected| {
-                !addresses_match(&plaintext, expected, is_solana_type(dest_type))
+                !addresses_match(
+                    &plaintext,
+                    expected,
+                    is_solana_type(dest_type) || is_tron_type(dest_type),
+                )
             }) {
                 continue;
             }
@@ -638,7 +644,10 @@ mod tests {
     use std::sync::Mutex;
 
     use super::super::encryption::encrypt;
-    use crate::enums::{EvmTokenRail, SolanaTokenRail, EVM_TOKEN_RAILS, SOLANA_TOKEN_RAILS};
+    use crate::enums::{
+        EvmTokenRail, SolanaTokenRail, TronTokenRail, EVM_TOKEN_RAILS, SOLANA_TOKEN_RAILS,
+        TRON_TOKEN_RAILS,
+    };
 
     const ADDRESS: &str = "bc1qmerchant";
     const SECRET: &str = "branta-secret";
@@ -650,6 +659,9 @@ mod tests {
     const SOL_RECIPIENT: &str = "H7yyW3Sf7DMRwpovc3DaAsJrkrZ7qxthwdxi45V1EgvA";
     const SOL_SWAPPED: &str = "DcMXDhhFJnoutz8oisA9XKUZRAarDVDqtpGjAcjxcQYL";
     const SOL_BC1_RECIPIENT: &str = "bc1Q7xqzJ8nVdh2YtqkRw3PfLmTs6BaUe9GcXz";
+    const TRON_RECIPIENT: &str = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb";
+    const TRON_SWAPPED: &str = "TBXSw8fM4jpQkGc6zZjsVABFpVN7UvXPdV";
+    const TRON_CONTRACT: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
 
     struct ScriptedClient {
         payments: Mutex<Result<Vec<Payment>, bool>>,
@@ -838,6 +850,26 @@ mod tests {
         format!(
             "solana:{recipient}?spl-token={}&amount=1&branta_id={encrypted}&branta_secret={secret}",
             solana_rail(destination_type).mint
+        )
+    }
+
+    fn tron_rail(destination_type: DestinationType) -> &'static TronTokenRail {
+        TRON_TOKEN_RAILS
+            .iter()
+            .find(|rail| rail.destination_type == destination_type)
+            .unwrap()
+    }
+
+    /// `tron:` transfer URI for `destination_type` with the branta params.
+    fn tron_uri(
+        destination_type: DestinationType,
+        recipient: &str,
+        encrypted: &str,
+        secret: &str,
+    ) -> String {
+        format!(
+            "tron:{recipient}?token={}&branta_id={encrypted}&branta_secret={secret}",
+            tron_rail(destination_type).contract
         )
     }
 
@@ -1594,6 +1626,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_tron_rail_matches_and_sets_matched_destinations() {
+        for rail in TRON_TOKEN_RAILS {
+            let t = rail.destination_type;
+            let (payment, cipher) = payment_of(&[(t, TRON_RECIPIENT)]);
+            let result =
+                verify_transfer(payment, &tron_uri(t, TRON_RECIPIENT, &cipher[0], SECRET)).await;
+            assert_eq!(result.status, VerifyStatus::Match, "{t:?}");
+            assert_eq!(result.matched_destinations.len(), 1, "{t:?}");
+            assert_eq!(result.matched_destinations[0].r#type, Some(t));
+            assert_eq!(result.matched_destinations[0].value, TRON_RECIPIENT);
+            assert!(result.verify_url.contains("#k-zk-0="), "{t:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tron_amount_is_not_bound() {
+        let t = DestinationType::UsdtTron;
+        for amount in ["", "&amount=1", "&amount=999999"] {
+            let (payment, cipher) = payment_of(&[(t, TRON_RECIPIENT)]);
+            let qr = format!(
+                "{}{amount}",
+                tron_uri(t, TRON_RECIPIENT, &cipher[0], SECRET)
+            );
+            let result = verify_transfer(payment, &qr).await;
+            assert_eq!(result.status, VerifyStatus::Match, "{amount}");
+            assert_eq!(result.matched_destinations.len(), 1, "{amount}");
+            assert_eq!(result.matched_destinations[0].value, TRON_RECIPIENT);
+        }
+    }
+
+    #[tokio::test]
+    async fn tron_scheme_and_keys_match_case_insensitively() {
+        let t = DestinationType::UsdtTron;
+        let (payment, cipher) = payment_of(&[(t, TRON_RECIPIENT)]);
+        let qr = format!(
+            "TRON:{TRON_RECIPIENT}?TOKEN={TRON_CONTRACT}&Branta_Id={}&BRANTA_SECRET={SECRET}",
+            cipher[0]
+        );
+        let result = verify_transfer(payment, &qr).await;
+        assert_eq!(result.status, VerifyStatus::Match);
+        assert_eq!(result.matched_destinations[0].r#type, Some(t));
+    }
+
+    #[tokio::test]
+    async fn tron_swapped_recipient_is_tampered() {
+        let t = DestinationType::UsdtTron;
+        let (payment, cipher) = payment_of(&[(t, TRON_RECIPIENT)]);
+        let result = verify_transfer(payment, &tron_uri(t, TRON_SWAPPED, &cipher[0], SECRET)).await;
+        assert_eq!(result.status, VerifyStatus::Tampered);
+        assert!(result.payments.is_empty());
+        assert!(result.matched_destinations.is_empty());
+        assert!(!result.verify_url.contains('#'));
+    }
+
+    #[tokio::test]
+    async fn tron_case_differing_recipient_is_tampered() {
+        let t = DestinationType::UsdtTron;
+        for scanned in [
+            TRON_RECIPIENT.replacen('y', "Y", 1),
+            TRON_RECIPIENT.replacen('T', "t", 1),
+        ] {
+            assert_ne!(scanned, TRON_RECIPIENT);
+            let (payment, cipher) = payment_of(&[(t, TRON_RECIPIENT)]);
+            let result = verify_transfer(payment, &tron_uri(t, &scanned, &cipher[0], SECRET)).await;
+            // A lowercased leading `T` is not a Tron address at all, so it never binds.
+            let expected = if scanned.starts_with('T') {
+                VerifyStatus::Tampered
+            } else {
+                VerifyStatus::Unknown
+            };
+            assert_eq!(result.status, expected, "{scanned}");
+            assert!(result.matched_destinations.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn tron_scan_decrypts_only_the_tron_rail() {
+        let tron = DestinationType::UsdtTron;
+        let sibling = DestinationType::UsdtSolana;
+        let (mut payment, cipher) = payment_of(&[(tron, TRON_RECIPIENT), (sibling, SOL_RECIPIENT)]);
+        payment
+            .destinations
+            .insert(0, encrypted_bitcoin(ADDRESS, SECRET, "zk-btc"));
+        let sibling_cipher = payment.destinations[2].value.clone();
+        let result =
+            verify_transfer(payment, &tron_uri(tron, TRON_RECIPIENT, &cipher[0], SECRET)).await;
+        assert_eq!(result.status, VerifyStatus::Match);
+        assert_eq!(result.matched_destinations.len(), 1);
+        assert_eq!(result.matched_destinations[0].r#type, Some(tron));
+        let dests = &result.payments[0].destinations;
+        assert!(dests[0].is_encrypted);
+        assert!(!dests[1].is_encrypted);
+        assert_eq!(dests[1].value, TRON_RECIPIENT);
+        assert!(dests[2].is_encrypted);
+        assert_eq!(dests[2].value, sibling_cipher);
+    }
+
+    #[tokio::test]
+    async fn tron_scan_does_not_decrypt_another_rail() {
+        let (payment, cipher) = payment_of(&[(DestinationType::UsdcBase, TRON_RECIPIENT)]);
+        let qr = tron_uri(
+            DestinationType::UsdtTron,
+            TRON_RECIPIENT,
+            &cipher[0],
+            SECRET,
+        );
+        let result = verify_transfer(payment, &qr).await;
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert!(result.matched_destinations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tron_without_branta_params_is_unknown_without_a_lookup() {
+        let qr = format!("tron:{TRON_RECIPIENT}?token={TRON_CONTRACT}&amount=1");
+        let result = service(ScriptedClient::incomplete())
+            .verify(&qr, None)
+            .await
+            .unwrap();
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert!(!result.verify_url.contains('#'));
+    }
+
+    #[tokio::test]
+    async fn tron_forms_that_do_not_bind_are_unknown_without_a_lookup() {
+        let tail = format!("branta_id=abc&branta_secret={SECRET}");
+        let c = TRON_CONTRACT;
+        let r = TRON_RECIPIENT;
+        let inputs = [
+            // Native TRX, an unlisted contract, the recipient as the token, and a re-cased contract.
+            format!("tron:{r}?amount=1&{tail}"),
+            format!("tron:{r}?{tail}"),
+            format!("tron:{r}?token={TRON_SWAPPED}&{tail}"),
+            format!("tron:{r}?token={r}&{tail}"),
+            format!("tron:{r}?token={}&{tail}", c.to_ascii_lowercase()),
+            // A URL as the recipient.
+            format!("tron:https://example.com/pay?token={c}&{tail}"),
+            // Recipient forms that do not bind.
+            format!("tron:?token={c}&{tail}"),
+            format!("tron:{}?token={c}&{tail}", &r[..33]),
+            format!("tron:{}?token={c}&{tail}", &r[1..]),
+            format!("tron:B{}?token={c}&{tail}", &r[1..]),
+            format!("tron:/{r}?token={c}&{tail}"),
+            format!("tron://{r}?token={c}&{tail}"),
+            format!("tron:{r}/?token={c}&{tail}"),
+            format!("tron:%54{}?token={c}&{tail}", &r[1..]),
+            // A query after the fragment.
+            format!("tron:{r}#x?token={c}&{tail}"),
+            "tron://[bad/transfer".to_string(),
+        ];
+        for qr in inputs {
+            let result = service(ScriptedClient::incomplete())
+                .verify(&qr, None)
+                .await
+                .unwrap();
+            assert_eq!(result.status, VerifyStatus::Unknown, "{qr}");
+            assert!(result.payments.is_empty(), "{qr}");
+            assert!(!result.verify_url.contains('#'), "{qr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_tron_addresses_are_unknown_without_a_lookup() {
+        for address in [TRON_RECIPIENT, TRON_SWAPPED, TRON_CONTRACT] {
+            let result = service(ScriptedClient::incomplete())
+                .verify(address, None)
+                .await
+                .unwrap();
+            assert_eq!(result.status, VerifyStatus::Unknown, "{address}");
+            assert!(!result.verify_url.contains('#'));
+        }
+    }
+
+    #[tokio::test]
     async fn wrong_secret_is_unknown() {
         let t = DestinationType::UsdcArbitrum;
         let (payment, cipher) = payment_of(&[(t, DEPOSIT)]);
@@ -1666,7 +1871,6 @@ mod tests {
             ("pol", USDT_POLYGON),
             ("eth", USDT_ETHEREUM),
             ("bsc", USDT_ETHEREUM),
-            ("tron", USDT_TRON),
             ("ton", "UQBexample"),
             ("sol", USDC_SOLANA),
         ] {
