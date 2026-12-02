@@ -1681,24 +1681,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tron_case_differing_recipient_is_tampered() {
+    async fn tron_recipient_differing_only_by_case_is_tampered() {
         let t = DestinationType::UsdtTron;
-        for scanned in [
-            TRON_RECIPIENT.replacen('y', "Y", 1),
-            TRON_RECIPIENT.replacen('T', "t", 1),
-        ] {
-            assert_ne!(scanned, TRON_RECIPIENT);
-            let (payment, cipher) = payment_of(&[(t, TRON_RECIPIENT)]);
-            let result = verify_transfer(payment, &tron_uri(t, &scanned, &cipher[0], SECRET)).await;
-            // A lowercased leading `T` is not a Tron address at all, so it never binds.
-            let expected = if scanned.starts_with('T') {
-                VerifyStatus::Tampered
-            } else {
-                VerifyStatus::Unknown
-            };
-            assert_eq!(result.status, expected, "{scanned}");
-            assert!(result.matched_destinations.is_empty());
-        }
+        let scanned = TRON_RECIPIENT.replacen('y', "Y", 1);
+        assert_ne!(scanned, TRON_RECIPIENT);
+        let (payment, cipher) = payment_of(&[(t, TRON_RECIPIENT)]);
+        let result = verify_transfer(payment, &tron_uri(t, &scanned, &cipher[0], SECRET)).await;
+        assert_eq!(result.status, VerifyStatus::Tampered);
+        assert!(result.matched_destinations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tron_recipient_with_a_lowercased_leading_t_is_not_a_tron_address() {
+        let t = DestinationType::UsdtTron;
+        let scanned = TRON_RECIPIENT.replacen('T', "t", 1);
+        assert_ne!(scanned, TRON_RECIPIENT);
+        let (payment, cipher) = payment_of(&[(t, TRON_RECIPIENT)]);
+        let result = verify_transfer(payment, &tron_uri(t, &scanned, &cipher[0], SECRET)).await;
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert!(result.matched_destinations.is_empty());
     }
 
     #[tokio::test]
