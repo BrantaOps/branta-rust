@@ -155,16 +155,45 @@ pub(crate) fn is_solana_type(r#type: DestinationType) -> bool {
         .any(|rail| rail.destination_type == r#type)
 }
 
+/// A Tron `tron:<recipient>?token=<contract>` rail.
+pub(crate) struct TronTokenRail {
+    /// Base58, so lookup is case-sensitive.
+    pub contract: &'static str,
+    pub destination_type: DestinationType,
+}
+
+/// The `token` contract selects one destination type.
+pub(crate) const TRON_TOKEN_RAILS: &[TronTokenRail] = &[TronTokenRail {
+    contract: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+    destination_type: DestinationType::UsdtTron,
+}];
+
+/// The destination type for a `token` contract, if it names a rail. Exact match.
+pub(crate) fn tron_token_type(contract: &str) -> Option<DestinationType> {
+    TRON_TOKEN_RAILS
+        .iter()
+        .find(|rail| rail.contract == contract)
+        .map(|rail| rail.destination_type)
+}
+
+/// Tron addresses are case-sensitive base58.
+pub(crate) fn is_tron_type(r#type: DestinationType) -> bool {
+    TRON_TOKEN_RAILS
+        .iter()
+        .any(|rail| rail.destination_type == r#type)
+}
+
 /// Address rails `add_payment` encrypts with one UUID secret.
-/// Tron and TON are included so POST still works. They have no verify URI.
+/// TON is included so POST still works. It has no verify URI.
 pub(crate) fn is_secret_key_address_type(r#type: DestinationType) -> bool {
     matches!(
         r#type,
-        DestinationType::BitcoinAddress | DestinationType::UsdtTron | DestinationType::UsdtTon
+        DestinationType::BitcoinAddress | DestinationType::UsdtTon
     ) || EVM_TOKEN_RAILS
         .iter()
         .any(|rail| rail.destination_type == r#type)
         || is_solana_type(r#type)
+        || is_tron_type(r#type)
 }
 
 /// The result of [`crate::BrantaService::verify`].
@@ -326,6 +355,41 @@ mod tests {
     }
 
     #[test]
+    fn tron_token_rails_have_one_type() {
+        assert_eq!(TRON_TOKEN_RAILS.len(), 1);
+        assert_eq!(
+            TRON_TOKEN_RAILS[0].destination_type,
+            DestinationType::UsdtTron
+        );
+    }
+
+    #[test]
+    fn tron_token_type_selects_by_exact_contract() {
+        let usdt = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+        assert_eq!(tron_token_type(usdt), Some(DestinationType::UsdtTron));
+        // Base58 is case-sensitive.
+        assert_eq!(tron_token_type(&usdt.to_ascii_lowercase()), None);
+        assert_eq!(tron_token_type(&usdt.to_ascii_uppercase()), None);
+        assert_eq!(tron_token_type(""), None);
+        // A recipient is not a contract.
+        assert_eq!(tron_token_type("T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb"), None);
+    }
+
+    #[test]
+    fn is_tron_type_covers_only_the_tron_rails() {
+        assert!(is_tron_type(DestinationType::UsdtTron));
+        for other in [
+            DestinationType::BitcoinAddress,
+            DestinationType::UsdtSolana,
+            DestinationType::UsdcSolana,
+            DestinationType::UsdtTon,
+            DestinationType::UsdcBase,
+        ] {
+            assert!(!is_tron_type(other), "{other:?}");
+        }
+    }
+
+    #[test]
     fn secret_key_helper_covers_bitcoin_verified_rails_and_post_only_types() {
         assert!(is_secret_key_address_type(DestinationType::BitcoinAddress));
         for rail in EVM_TOKEN_RAILS {
@@ -334,10 +398,11 @@ mod tests {
         for rail in SOLANA_TOKEN_RAILS {
             assert!(is_secret_key_address_type(rail.destination_type));
         }
-        // Tron and TON still encrypt on add_payment. They have no verify URI.
-        for post_only in [DestinationType::UsdtTron, DestinationType::UsdtTon] {
-            assert!(is_secret_key_address_type(post_only), "{post_only:?}");
+        for rail in TRON_TOKEN_RAILS {
+            assert!(is_secret_key_address_type(rail.destination_type));
         }
+        // TON still encrypts on add_payment. It has no verify URI.
+        assert!(is_secret_key_address_type(DestinationType::UsdtTon));
         assert!(!is_secret_key_address_type(DestinationType::Bolt11));
         assert!(!is_secret_key_address_type(DestinationType::ArkAddress));
         assert!(!is_secret_key_address_type(DestinationType::SilentPayment));

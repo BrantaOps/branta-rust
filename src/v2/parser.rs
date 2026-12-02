@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use percent_encoding::percent_decode_str;
 
-use crate::enums::{evm_token_type, solana_token_type, DestinationType};
+use crate::enums::{evm_token_type, solana_token_type, tron_token_type, DestinationType};
 use crate::extensions::{derived_key_type, is_ark, is_bolt11, is_silent_payment};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +24,7 @@ pub(crate) struct QrParser {
     /// Destination types this scan may decrypt.
     /// ERC-681 sets one type from the chain id and token contract.
     /// Solana Pay sets one type from the `spl-token` mint.
+    /// `tron:` sets one type from the `token` contract.
     /// Bitcoin sets `BitcoinAddress`.
     pub expected_secret_key_types: Vec<DestinationType>,
 }
@@ -49,11 +50,11 @@ impl QrParser {
         };
 
         let scheme_lower = scheme.to_ascii_lowercase();
-        if scheme_lower == "ethereum" || scheme_lower == "solana" {
-            let transfer = if scheme_lower == "ethereum" {
-                parse_erc681(&text)
-            } else {
-                parse_solana_pay(&text)
+        if scheme_lower == "ethereum" || scheme_lower == "solana" || scheme_lower == "tron" {
+            let transfer = match scheme_lower.as_str() {
+                "ethereum" => parse_erc681(&text),
+                "solana" => parse_solana_pay(&text),
+                _ => parse_tron(&text),
             };
             let Some((destination_type, address)) = transfer else {
                 parser.destinations.push(QrDestination {
@@ -308,6 +309,29 @@ fn parse_solana_pay(text: &str) -> Option<(DestinationType, String)> {
     }
     let query = parse_query(&extract_query(text));
     let destination_type = solana_token_type(query.get("spl-token")?)?;
+    Some((destination_type, recipient.to_string()))
+}
+
+/// `T` then 33 base58 characters (no `0`, `O`, `I`, `l`), 34 in all. Case-sensitive.
+fn is_tron_address(value: &str) -> bool {
+    value.len() == 34
+        && value.starts_with('T')
+        && value.bytes().skip(1).all(|b| {
+            matches!(b, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z')
+        })
+}
+
+/// Tron transfer. The `token` contract selects one destination type.
+/// The path is the recipient and nothing else: `tron:/<addr>` is not the documented shape.
+/// A missing `token` is a native TRX request, which is not bound.
+fn parse_tron(text: &str) -> Option<(DestinationType, String)> {
+    let after = text.split_once(':').map(|(_, after)| after).unwrap_or("");
+    let recipient = after.split(['?', '#']).next().unwrap_or("");
+    if !is_tron_address(recipient) {
+        return None;
+    }
+    let query = parse_query(&extract_query(text));
+    let destination_type = tron_token_type(query.get("token")?)?;
     Some((destination_type, recipient.to_string()))
 }
 
@@ -842,7 +866,7 @@ mod tests {
 
     #[test]
     fn removed_chain_schemes_do_not_bind() {
-        for scheme in ["pol", "eth", "bsc", "tron", "ton", "sol"] {
+        for scheme in ["pol", "eth", "bsc", "ton", "sol"] {
             let text = format!(
                 "{scheme}:0x278297528c32eCa01295B0d2135984d3442ec963?value=50&branta_id=abc&branta_secret=1234"
             );
@@ -852,6 +876,202 @@ mod tests {
             assert!(!parser.destinations[0].secret_key, "{scheme}");
             assert!(parser.expected_secret_key_types.is_empty(), "{scheme}");
             assert!(!parser.is_on_chain_zk(), "{scheme}");
+        }
+    }
+
+    const TRON_USDT: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+    const TRON_RECIPIENT: &str = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb";
+
+    #[test]
+    fn tron_transfer_binds_the_recipient_and_one_token() {
+        let parser = QrParser::new(&format!(
+            "tron:{TRON_RECIPIENT}?token={TRON_USDT}&amount=1.5&branta_id=abc%2Bdef%3D&branta_secret=1234"
+        ));
+        assert_eq!(parser.destination(), Some(TRON_RECIPIENT));
+        assert_eq!(parser.destinations.len(), 1);
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtTron)
+        );
+        assert!(parser.destinations[0].secret_key);
+        assert_eq!(
+            parser.expected_secret_key_types,
+            vec![DestinationType::UsdtTron]
+        );
+        assert_eq!(parser.on_chain_encryption_text, "abc+def=");
+        assert_eq!(parser.on_chain_encryption_secret, "1234");
+        assert!(!parser.has_unverifiable_instruction);
+    }
+
+    #[test]
+    fn every_tron_rail_binds_the_recipient_and_one_type() {
+        for rail in crate::enums::TRON_TOKEN_RAILS {
+            let parser = QrParser::new(&format!(
+                "tron:{TRON_RECIPIENT}?token={}&branta_id=a&branta_secret=b",
+                rail.contract
+            ));
+            assert_eq!(parser.destination(), Some(TRON_RECIPIENT));
+            assert_eq!(parser.destinations[0].r#type, Some(rail.destination_type));
+            assert_eq!(
+                parser.expected_secret_key_types,
+                vec![rail.destination_type]
+            );
+        }
+    }
+
+    #[test]
+    fn tron_scheme_and_query_keys_are_case_insensitive_but_values_keep_case() {
+        for text in [
+            format!("TRON:{TRON_RECIPIENT}?TOKEN={TRON_USDT}&Branta_Id=abc&BRANTA_SECRET=Ab1"),
+            format!("Tron:{TRON_RECIPIENT}?Token={TRON_USDT}&branta_id=abc&branta_secret=Ab1"),
+        ] {
+            let parser = QrParser::new(&text);
+            assert_eq!(parser.destination(), Some(TRON_RECIPIENT), "{text}");
+            assert_eq!(
+                parser.destinations[0].r#type,
+                Some(DestinationType::UsdtTron),
+                "{text}"
+            );
+            assert_eq!(parser.on_chain_encryption_text, "abc", "{text}");
+            assert_eq!(parser.on_chain_encryption_secret, "Ab1", "{text}");
+        }
+    }
+
+    #[test]
+    fn tron_first_repeated_key_wins() {
+        let parser = QrParser::new(&format!(
+            "tron:{TRON_RECIPIENT}?token={TRON_USDT}&token=nope&branta_id=a&branta_id=b&branta_secret=s"
+        ));
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtTron)
+        );
+        assert_eq!(parser.on_chain_encryption_text, "a");
+        // A repeated key keeps the first value even when the first is unlisted.
+        let unlisted_first = QrParser::new(&format!(
+            "tron:{TRON_RECIPIENT}?token=nope&token={TRON_USDT}&branta_id=a&branta_secret=s"
+        ));
+        assert!(unlisted_first.destinations[0].r#type.is_none());
+    }
+
+    #[test]
+    fn tron_amount_is_not_part_of_the_binding() {
+        for amount in ["", "&amount=1", "&amount=999999999999999999999"] {
+            let parser = QrParser::new(&format!(
+                "tron:{TRON_RECIPIENT}?token={TRON_USDT}{amount}&branta_id=a&branta_secret=b"
+            ));
+            assert_eq!(parser.destination(), Some(TRON_RECIPIENT), "{amount}");
+            assert_eq!(
+                parser.destinations[0].r#type,
+                Some(DestinationType::UsdtTron),
+                "{amount}"
+            );
+        }
+    }
+
+    #[test]
+    fn tron_params_in_the_fragment_are_not_read() {
+        let parser = QrParser::new(&format!(
+            "tron:{TRON_RECIPIENT}?token={TRON_USDT}#&branta_id=abc&branta_secret=1234"
+        ));
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtTron)
+        );
+        assert_eq!(parser.on_chain_encryption_text, "");
+        // A fragment after the query is dropped.
+        let after = QrParser::new(&format!(
+            "tron:{TRON_RECIPIENT}?token={TRON_USDT}&branta_id=a&branta_secret=b#x"
+        ));
+        assert_eq!(after.destination(), Some(TRON_RECIPIENT));
+        assert_eq!(after.on_chain_encryption_secret, "b");
+        // A query after the fragment is not read.
+        let query_in_fragment = QrParser::new(&format!(
+            "tron:{TRON_RECIPIENT}#frag?token={TRON_USDT}&branta_id=a&branta_secret=b"
+        ));
+        assert!(query_in_fragment.destinations[0].r#type.is_none());
+        assert_eq!(query_in_fragment.on_chain_encryption_text, "");
+    }
+
+    #[test]
+    fn tron_forms_that_do_not_bind() {
+        let tail = "branta_id=abc&branta_secret=1234";
+        let lower_usdt = TRON_USDT.to_ascii_lowercase();
+        let forms = [
+            // Native TRX: no token.
+            format!("tron:{TRON_RECIPIENT}?amount=1&{tail}"),
+            format!("tron:{TRON_RECIPIENT}?{tail}"),
+            format!("tron:{TRON_RECIPIENT}&{tail}"),
+            // Empty, unlisted, recipient-as-token, or re-cased contract.
+            format!("tron:{TRON_RECIPIENT}?token=&{tail}"),
+            format!("tron:{TRON_RECIPIENT}?token={TRON_RECIPIENT}&{tail}"),
+            format!("tron:{TRON_RECIPIENT}?token={lower_usdt}&{tail}"),
+            // A URL as the recipient.
+            format!("tron:https://example.com/pay?token={TRON_USDT}&{tail}"),
+            // Missing, short, long, or malformed recipient.
+            format!("tron:?token={TRON_USDT}&{tail}"),
+            format!("tron:{}?token={TRON_USDT}&{tail}", &TRON_RECIPIENT[..33]),
+            format!("tron:{TRON_RECIPIENT}1?token={TRON_USDT}&{tail}"),
+            format!("tron:{}?token={TRON_USDT}&{tail}", &TRON_RECIPIENT[1..]),
+            format!("tron:B{}?token={TRON_USDT}&{tail}", &TRON_RECIPIENT[1..]),
+            format!("tron:t{}?token={TRON_USDT}&{tail}", &TRON_RECIPIENT[1..]),
+            format!("tron:T0{}?token={TRON_USDT}&{tail}", &TRON_RECIPIENT[2..]),
+            format!("tron:TO{}?token={TRON_USDT}&{tail}", &TRON_RECIPIENT[2..]),
+            format!("tron:TI{}?token={TRON_USDT}&{tail}", &TRON_RECIPIENT[2..]),
+            format!("tron:Tl{}?token={TRON_USDT}&{tail}", &TRON_RECIPIENT[2..]),
+            format!("tron:{TRON_RECIPIENT}\u{200b}?token={TRON_USDT}&{tail}"),
+            format!("tron:{TRON_RECIPIENT} ?token={TRON_USDT}&{tail}"),
+            format!("tron: {TRON_RECIPIENT}?token={TRON_USDT}&{tail}"),
+            // The path is the recipient and nothing else.
+            format!("tron:/{TRON_RECIPIENT}?token={TRON_USDT}&{tail}"),
+            format!("tron://{TRON_RECIPIENT}?token={TRON_USDT}&{tail}"),
+            format!("tron:{TRON_RECIPIENT}/?token={TRON_USDT}&{tail}"),
+            format!("tron:{TRON_RECIPIENT}/x?token={TRON_USDT}&{tail}"),
+            format!("tron:{TRON_RECIPIENT}@x?token={TRON_USDT}&{tail}"),
+            // No percent-decoding of the path.
+            format!("tron:%54{}?token={TRON_USDT}&{tail}", &TRON_RECIPIENT[1..]),
+            // An EVM address is not a Tron recipient.
+            format!("tron:0x278297528c32eCa01295B0d2135984d3442ec963?token={TRON_USDT}&{tail}"),
+            // Wrong scheme.
+            format!("trx:{TRON_RECIPIENT}?token={TRON_USDT}&{tail}"),
+            format!("tron{TRON_RECIPIENT}?token={TRON_USDT}&{tail}"),
+        ];
+        for text in forms {
+            let parser = QrParser::new(&text);
+            assert!(parser.destinations[0].r#type.is_none(), "{text}");
+            assert!(parser.expected_secret_key_types.is_empty(), "{text}");
+            assert_eq!(parser.on_chain_encryption_text, "", "{text}");
+            assert_eq!(parser.on_chain_encryption_secret, "", "{text}");
+            assert!(!parser.destinations[0].secret_key, "{text}");
+            assert!(!parser.has_unverifiable_instruction, "{text}");
+        }
+    }
+
+    #[test]
+    fn tron_query_values_are_percent_decoded_but_the_path_is_not() {
+        let parser = QrParser::new(&format!(
+            "tron:{TRON_RECIPIENT}?token=%54R7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t&branta_id=a&branta_secret=b"
+        ));
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtTron)
+        );
+    }
+
+    #[test]
+    fn unparseable_or_non_ascii_tron_input_is_an_untyped_destination() {
+        let parser = QrParser::new("tron://[bad/transfer");
+        assert_eq!(parser.destination(), Some("tron://[bad/transfer"));
+        assert!(parser.destinations[0].r#type.is_none());
+        for text in [
+            "tron:é?token=é",
+            "tron:\u{1F600}#é?é",
+            "tron:é\u{1F600}é?token=TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+        ] {
+            assert!(
+                QrParser::new(text).destinations[0].r#type.is_none(),
+                "{text}"
+            );
         }
     }
 

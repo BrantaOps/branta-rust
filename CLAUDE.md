@@ -4,7 +4,7 @@ Rust SDK published on crates.io as `branta`. Consumers (wallets, platforms, pare
 
 ## Behavior contract
 
-What `verify` returns and how ERC-681 and Solana Pay URIs are parsed: [Status rules](https://developer.branta.pro/setup/send/status-rules). Which rails encrypt with what key: [Encryption](https://developer.branta.pro/setup/receive/encryption). Send handling is on [Send](https://developer.branta.pro/setup/send), and the type list on [Destination types](https://developer.branta.pro/destination-types). Do not restate them here. Change the docs first, then the SDK.
+What `verify` returns and how ERC-681, Solana Pay, and `tron:` URIs are parsed: [Status rules](https://developer.branta.pro/setup/send/status-rules). Which rails encrypt with what key: [Encryption](https://developer.branta.pro/setup/receive/encryption). Send handling is on [Send](https://developer.branta.pro/setup/send), and the type list on [Destination types](https://developer.branta.pro/destination-types). Do not restate them here. Change the docs first, then the SDK.
 
 Invariants that break silently. Check them before you change `verify` or `addPayment`:
 
@@ -22,7 +22,7 @@ Invariants that break silently. Check them before you change `verify` or `addPay
 - `add_payment` returns `UnsupportedDestinationType` for a type it cannot encrypt.
 - `Destination.id` is sent as `zk_id`. Wire `zk` is always `true`. An unset TTL (`0`) is omitted.
 - `verify` parses first. Multi-value payloads go through `QrParser` whether they came from a scan or a paste.
-- `DestinationType` is only what `add_payment` accepts. It also includes `usdt_tron` and `usdt_ton`. They can be posted but no URI verifies them, and they are not on the public Destination types page. There is no `usdc_ton`.
+- `DestinationType` is only what `add_payment` accepts. It also includes `usdt_ton`. It can be posted but no URI verifies it, and it is not on the public Destination types page. There is no `usdc_ton`.
 - `BrantaApiOptions` is the constructor argument and the per-call override. A missing environment uses staging. `hmac_secret` signs `POST /v2/payments` for platforms with Require HMAC on and is not deprecated. For parent platforms, a shared `api_key` plus `set_brand` replaces the deprecated per-client HMAC flow.
 - `set_brand` is the method and the wire field is `brand` (`{name, logo_url, logo_light_url}`). `set_child_platform` and `Payment.child_platform` stay only as deprecated aliases: the method delegates to `set_brand`, and `child_platform` is never sent. The effective brand is `brand`, else `child_platform`. A parsed payload accepts either key (`brand` wins) and mirrors it into both fields. Internal code must not call the deprecated names.
 - Crypto output must match every sibling SDK byte for byte. The test vector is on the Encryption page. See `src/v2/encryption.rs`.
@@ -32,7 +32,7 @@ Invariants that break silently. Check them before you change `verify` or `addPay
 ## Crate layout
 
 - `src/lib.rs` — public exports: `BrantaService`, `PaymentBuilder`, `BrantaApiOptions`, `BrantaEnvironment`, `DestinationType`, `VerifyStatus`, `VerifyResult`, `AddPaymentResult`, `Payment`, `Destination`, `Platform`, `BrantaError`.
-- `src/v2/` is private. `service.rs` orchestrates encrypt/decrypt. `client.rs` is the raw HTTP layer. Do not export `BrantaClient`, `QrParser`, AES types, `GuidSecretGenerator`, or the rail tables and helpers (`EVM_TOKEN_RAILS`, `evm_token_type`, `SOLANA_TOKEN_RAILS`, `solana_token_type`, `is_solana_type`, `is_secret_key_address_type`).
+- `src/v2/` is private. `service.rs` orchestrates encrypt/decrypt. `client.rs` is the raw HTTP layer. Do not export `BrantaClient`, `QrParser`, AES types, `GuidSecretGenerator`, or the rail tables and helpers (`EVM_TOKEN_RAILS`, `evm_token_type`, `SOLANA_TOKEN_RAILS`, `solana_token_type`, `is_solana_type`, `TRON_TOKEN_RAILS`, `tron_token_type`, `is_tron_type`, `is_secret_key_address_type`).
 - `examples/branta_example.rs` — runnable demo.
 - `tests/integration_test.rs` — live staging and production lookups, skipped unless `BRANTA_RUN_INTEGRATION=1`. Write tests (multi-rail round-trips / combos) also need `BRANTA_API_KEY`.
 - `tests/public_api_test.rs` — locks the consumer surface.
@@ -42,7 +42,7 @@ Invariants that break silently. Check them before you change `verify` or `addPay
 - Build: `cargo build`
 - Test: `cargo test`
 - Live integration tests: `BRANTA_RUN_INTEGRATION=1 cargo test --test integration_test`
-- Live staging write tests: `BRANTA_RUN_INTEGRATION=1 BRANTA_API_KEY=… cargo test --test integration_test staging_`. This runs `staging_bitcoin_round_trip`, `staging_evm_round_trip`, `staging_post_only_rails_encrypt`, and `staging_live_combos`, plus the read-only `staging_example_qr_codes`.
+- Live staging write tests: `BRANTA_RUN_INTEGRATION=1 BRANTA_API_KEY=… cargo test --test integration_test staging_`. This runs `staging_bitcoin_round_trip`, `staging_evm_round_trip`, `staging_solana_round_trip`, `staging_tron_round_trip`, `staging_post_only_rails_encrypt`, and `staging_live_combos`, plus the read-only `staging_example_qr_codes`.
 - Lint: `cargo clippy --all-targets -- -D warnings`
 - Format: `cargo fmt --check`
 - Release: bump `version` in `Cargo.toml`, add a `CHANGELOG.md` entry, `cargo publish`, then tag the release commit `vX.Y.Z` and push the tag. Do not publish until asked.

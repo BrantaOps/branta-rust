@@ -24,7 +24,7 @@ let result = service.verify(input, None).await?; // scanned QR or pasted text
 match result.status {
     branta::VerifyStatus::Match => {
         // Show the card for result.payments[0]. Link it to result.verify_url.
-        // Pay from result.matched_destinations. For an ERC-681 or Solana Pay stablecoin scan, the
+        // Pay from result.matched_destinations. For an ERC-681, Solana Pay, or `tron:` stablecoin scan, the
         // token is on matched_destinations[i].r#type.
     }
     branta::VerifyStatus::Unknown => {
@@ -63,7 +63,7 @@ let added = service.add_payment(&payment, None).await?;
 // Link the sender to added.verify_url.
 ```
 
-`add_payment` accepts the types on [Destination types](https://developer.branta.pro/destination-types). Pass the type for stablecoins. A bare address is not auto-detected. `usdt_tron` and `usdt_ton` also encrypt and post, but no URI verifies them.
+`add_payment` accepts the types on [Destination types](https://developer.branta.pro/destination-types). Pass the type for stablecoins. A bare address is not auto-detected. `usdt_ton` also encrypts and posts, but no URI verifies it.
 
 ### Brand
 
