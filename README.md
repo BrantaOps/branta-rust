@@ -23,23 +23,15 @@ let result = service.verify(input, None).await?; // scanned QR or pasted text
 
 match result.status {
     branta::VerifyStatus::Match => {
-        // Show the card for result.payments[0]. Link it to result.verify_url.
-        // Pay from result.matched_destinations. For an ERC-681, Solana Pay, or `tron:` stablecoin scan, the
-        // token is on matched_destinations[i].r#type.
+        // verified: result.payments, result.matched_destinations, result.verify_url
     }
-    branta::VerifyStatus::Unknown => {
-        // Not in Branta. Show nothing.
-    }
-    branta::VerifyStatus::Tampered => {
-        // Destination was altered. Warn. Do not show a verified card.
-    }
-    branta::VerifyStatus::Incomplete => {
-        // Branta could not complete the check. Tell the user. Do not block send.
-    }
+    branta::VerifyStatus::Unknown => {}
+    branta::VerifyStatus::Tampered => {}
+    branta::VerifyStatus::Incomplete => {}
 }
 ```
 
-Rules for each status: [Status rules](https://developer.branta.pro/setup/send/status-rules). Supported types: [Destination types](https://developer.branta.pro/destination-types).
+What to show for each status: [Send](https://developer.branta.pro/setup/send). What produces each status: [Status rules](https://developer.branta.pro/setup/send/status-rules).
 
 ## Receive
 
@@ -63,7 +55,7 @@ let added = service.add_payment(&payment, None).await?;
 // Link the sender to added.verify_url.
 ```
 
-`add_payment` accepts the types on [Destination types](https://developer.branta.pro/destination-types). Pass the type for stablecoins. A bare address is not auto-detected. `usdt_ton` also encrypts and posts, but no URI verifies it.
+`add_payment` accepts the types on [Destination types](https://developer.branta.pro/destination-types).
 
 ### Brand
 
@@ -76,11 +68,9 @@ let payment = PaymentBuilder::new()
     .build();
 ```
 
-`set_child_platform` and `Payment.child_platform` are the deprecated old names. They still work: `set_child_platform` calls `set_brand`, and the SDK never sends `child_platform`. A parsed payload fills `brand` from `brand` or `child_platform` (`brand` wins) and mirrors it into `child_platform`.
-
 ### HMAC signing
 
-If Branta enabled Require HMAC on your platform, create a Secret in Guardrail and set it as `hmac_secret`. The service signs each `add_payment`. Keep it server-side. See [HMAC signing](https://developer.branta.pro/setup/receive/hmac-signing).
+Create a Secret in Guardrail and set it as `hmac_secret`. The service signs each `add_payment`. Keep it server-side. See [HMAC signing](https://developer.branta.pro/setup/receive/hmac-signing).
 
 ```rust
 let mut options = BrantaApiOptions::new(BrantaEnvironment::Production);
