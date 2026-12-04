@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use percent_encoding::percent_decode_str;
 
-use crate::enums::{evm_token_type, solana_token_type, tron_token_type, DestinationType};
+use crate::enums::{
+    evm_token_type, solana_token_type, ton_token_type, tron_token_type, DestinationType,
+};
 use crate::extensions::{derived_key_type, is_ark, is_bolt11, is_silent_payment};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +27,7 @@ pub(crate) struct QrParser {
     /// ERC-681 sets one type from the chain id and token contract.
     /// Solana Pay sets one type from the `spl-token` mint.
     /// `tron:` sets one type from the `token` contract.
+    /// `ton://transfer` sets one type from the `jetton` master.
     /// Bitcoin sets `BitcoinAddress`.
     pub expected_secret_key_types: Vec<DestinationType>,
 }
@@ -50,11 +53,15 @@ impl QrParser {
         };
 
         let scheme_lower = scheme.to_ascii_lowercase();
-        if scheme_lower == "ethereum" || scheme_lower == "solana" || scheme_lower == "tron" {
+        if matches!(
+            scheme_lower.as_str(),
+            "ethereum" | "solana" | "tron" | "ton"
+        ) {
             let transfer = match scheme_lower.as_str() {
                 "ethereum" => parse_erc681(&text),
                 "solana" => parse_solana_pay(&text),
-                _ => parse_tron(&text),
+                "tron" => parse_tron(&text),
+                _ => parse_ton(&text),
             };
             let Some((destination_type, address)) = transfer else {
                 parser.destinations.push(QrDestination {
@@ -332,6 +339,29 @@ fn parse_tron(text: &str) -> Option<(DestinationType, String)> {
     }
     let query = parse_query(&extract_query(text));
     let destination_type = tron_token_type(query.get("token")?)?;
+    Some((destination_type, recipient.to_string()))
+}
+
+/// 48 base64url characters. Case-sensitive.
+fn is_ton_address(value: &str) -> bool {
+    value.len() == 48
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// TON jetton transfer, `ton://transfer/<recipient>?jetton=<master>`. The `jetton` master selects
+/// one destination type. `transfer` is the host and the recipient is the whole path, so any other
+/// shape is not bound. A missing `jetton` is a native Toncoin transfer, which is not bound.
+fn parse_ton(text: &str) -> Option<(DestinationType, String)> {
+    let after = text.split_once(':').map(|(_, after)| after).unwrap_or("");
+    let rest = after.strip_prefix("//transfer/")?;
+    let recipient = rest.split(['?', '#']).next().unwrap_or("");
+    if !is_ton_address(recipient) {
+        return None;
+    }
+    let query = parse_query(&extract_query(text));
+    let destination_type = ton_token_type(query.get("jetton")?)?;
     Some((destination_type, recipient.to_string()))
 }
 
@@ -1067,6 +1097,196 @@ mod tests {
             "tron:é?token=é",
             "tron:\u{1F600}#é?é",
             "tron:é\u{1F600}é?token=TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+        ] {
+            assert!(
+                QrParser::new(text).destinations[0].r#type.is_none(),
+                "{text}"
+            );
+        }
+    }
+
+    const TON_MASTER: &str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+    const TON_RECIPIENT: &str = "UQDYzZmfsrGzhObKJUw4gzdeIxEai3jAFbiGKGwxvxHinf4K";
+
+    #[test]
+    fn ton_transfer_binds_the_recipient_and_one_token() {
+        let parser = QrParser::new(&format!(
+            "ton://transfer/{TON_RECIPIENT}?jetton={TON_MASTER}&amount=5000&text=hello&branta_id=abc%2Bdef%3D&branta_secret=sec"
+        ));
+        assert_eq!(parser.destination(), Some(TON_RECIPIENT));
+        assert_eq!(parser.destinations.len(), 1);
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtTon)
+        );
+        assert!(parser.destinations[0].secret_key);
+        assert_eq!(
+            parser.expected_secret_key_types,
+            vec![DestinationType::UsdtTon]
+        );
+        assert_eq!(parser.on_chain_encryption_text, "abc+def=");
+        assert_eq!(parser.on_chain_encryption_secret, "sec");
+    }
+
+    #[test]
+    fn every_ton_rail_binds_the_recipient_and_one_type() {
+        for rail in crate::enums::TON_TOKEN_RAILS {
+            let parser = QrParser::new(&format!(
+                "ton://transfer/{TON_RECIPIENT}?jetton={}&branta_id=a&branta_secret=b",
+                rail.master
+            ));
+            assert_eq!(parser.destination(), Some(TON_RECIPIENT));
+            assert_eq!(parser.destinations[0].r#type, Some(rail.destination_type));
+            assert_eq!(
+                parser.expected_secret_key_types,
+                vec![rail.destination_type]
+            );
+        }
+    }
+
+    #[test]
+    fn ton_keeps_recipient_case_and_first_repeated_key_wins() {
+        let parser = QrParser::new(&format!(
+            "TON://transfer/{TON_RECIPIENT}?JETTON={TON_MASTER}&jetton={TON_RECIPIENT}&branta_id=id&branta_secret=sec#jetton={TON_RECIPIENT}"
+        ));
+        assert_eq!(parser.destination(), Some(TON_RECIPIENT));
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtTon)
+        );
+        // The first copy wins, so a bad first `jetton` is not rescued by a later good one.
+        let first_bad = QrParser::new(&format!(
+            "ton://transfer/{TON_RECIPIENT}?jetton=nope&jetton={TON_MASTER}&branta_id=a&branta_secret=b"
+        ));
+        assert!(first_bad.destinations[0].r#type.is_none());
+        // A `jetton` in the fragment is never read.
+        let fragment = QrParser::new(&format!(
+            "ton://transfer/{TON_RECIPIENT}?branta_id=a&branta_secret=b#jetton={TON_MASTER}"
+        ));
+        assert!(fragment.destinations[0].r#type.is_none());
+    }
+
+    #[test]
+    fn ton_ignores_text_bin_and_exp() {
+        let parser = QrParser::new(&format!(
+            "ton://transfer/{TON_RECIPIENT}?jetton={TON_MASTER}&amount=1&text=x&bin=te6cc&exp=1900000000&branta_id=id&branta_secret=sec"
+        ));
+        assert_eq!(parser.destination(), Some(TON_RECIPIENT));
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtTon)
+        );
+    }
+
+    #[test]
+    fn ton_forms_that_do_not_bind() {
+        let tail = "branta_id=abc&branta_secret=1234";
+        let m = TON_MASTER;
+        let r = TON_RECIPIENT;
+        let lower_master = m.to_ascii_lowercase();
+        let forms = [
+            // Native Toncoin, the recipient as the jetton, and a re-cased master.
+            format!("ton://transfer/{r}?amount=5000&{tail}"),
+            format!("ton://transfer/{r}?jetton=&{tail}"),
+            format!("ton://transfer/{r}?jetton={r}&{tail}"),
+            format!("ton://transfer/{r}?jetton={lower_master}&{tail}"),
+            // Recipient forms that do not bind.
+            format!("ton://transfer/{}?jetton={m}&{tail}", &r[1..]),
+            format!("ton://transfer/{r}A?jetton={m}&{tail}"),
+            format!("ton://transfer/0:83dfd552e63729b472fcbcc8c45ebcc6691702558b68ec7527e1ba403a0f31a8?jetton={m}&{tail}"),
+            format!("ton://transfer/?jetton={m}&{tail}"),
+            format!("ton://transfer/{r}/?jetton={m}&{tail}"),
+            format!("ton://transfer/{r}/x?jetton={m}&{tail}"),
+            format!("ton://transfer//{r}?jetton={m}&{tail}"),
+            format!("ton://transfer/%55{}?jetton={m}&{tail}", &r[1..]),
+            format!("ton://transfer/{}+?jetton={m}&{tail}", &r[1..]),
+            // Wrong host, userinfo, port, or no host.
+            format!("ton://send/{r}?jetton={m}&{tail}"),
+            format!("ton://Transfer/{r}?jetton={m}&{tail}"),
+            format!("ton://x@transfer/{r}?jetton={m}&{tail}"),
+            format!("ton://transfer:80/{r}?jetton={m}&{tail}"),
+            format!("ton:{r}?jetton={m}&{tail}"),
+            format!("ton:transfer/{r}?jetton={m}&{tail}"),
+            format!("ton:/transfer/{r}?jetton={m}&{tail}"),
+            format!("ton:///transfer/{r}?jetton={m}&{tail}"),
+            format!("ton://{r}?jetton={m}&{tail}"),
+            // A query after the fragment.
+            format!("ton://transfer/{r}#x?jetton={m}&{tail}"),
+            // Wrong scheme.
+            format!("tonn://transfer/{r}?jetton={m}&{tail}"),
+        ];
+        for text in forms {
+            let parser = QrParser::new(&text);
+            assert!(parser.destinations[0].r#type.is_none(), "{text}");
+            assert!(parser.expected_secret_key_types.is_empty(), "{text}");
+            assert_eq!(parser.on_chain_encryption_text, "", "{text}");
+            assert_eq!(parser.on_chain_encryption_secret, "", "{text}");
+            assert!(!parser.destinations[0].secret_key, "{text}");
+            assert!(!parser.has_unverifiable_instruction, "{text}");
+        }
+    }
+
+    #[test]
+    fn ton_does_not_bind_userinfo_port_host_case_or_dot_segments() {
+        let r = TON_RECIPIENT;
+        let other = "EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by";
+        let tail = format!("jetton={TON_MASTER}&branta_id=abc&branta_secret=1234");
+
+        // Positive control: the plain form binds usdt_ton with the recipient as the value.
+        let control = QrParser::new(&format!("ton://transfer/{r}?{tail}"));
+        assert_eq!(control.destination(), Some(r));
+        assert_eq!(
+            control.destinations[0].r#type,
+            Some(DestinationType::UsdtTon)
+        );
+        assert!(control.destinations[0].secret_key);
+        assert_eq!(
+            control.expected_secret_key_types,
+            vec![DestinationType::UsdtTon]
+        );
+
+        let forms = [
+            format!("ton://x@transfer/{r}?{tail}"),
+            format!("ton://{other}@transfer/{r}?{tail}"),
+            format!("ton://transfer@transfer/{r}?{tail}"),
+            format!("ton://transfer:80/{r}?{tail}"),
+            format!("ton://transfer:/{r}?{tail}"),
+            format!("ton://TRANSFER/{r}?{tail}"),
+            format!("ton://transfer/{other}/../{r}?{tail}"),
+            format!("ton://transfer/./{r}?{tail}"),
+            format!("ton://transfer/%45{}?{tail}", &r[1..]),
+        ];
+        for text in forms {
+            let parser = QrParser::new(&text);
+            assert!(parser.destinations[0].r#type.is_none(), "{text}");
+            assert!(parser.expected_secret_key_types.is_empty(), "{text}");
+            assert_eq!(parser.on_chain_encryption_text, "", "{text}");
+            assert_eq!(parser.on_chain_encryption_secret, "", "{text}");
+            assert!(!parser.destinations[0].secret_key, "{text}");
+        }
+    }
+
+    #[test]
+    fn ton_query_values_are_percent_decoded_but_the_path_is_not() {
+        let parser = QrParser::new(&format!(
+            "ton://transfer/{TON_RECIPIENT}?jetton=%45QCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs&branta_id=a&branta_secret=b"
+        ));
+        assert_eq!(
+            parser.destinations[0].r#type,
+            Some(DestinationType::UsdtTon)
+        );
+    }
+
+    #[test]
+    fn unparseable_or_non_ascii_ton_input_is_an_untyped_destination() {
+        let parser = QrParser::new("ton://[bad/transfer");
+        assert_eq!(parser.destination(), Some("ton://[bad/transfer"));
+        assert!(parser.destinations[0].r#type.is_none());
+        for text in [
+            "ton://transfer/é?jetton=é",
+            "ton://transfer/\u{1F600}#é?é",
+            "ton://transfer/é\u{1F600}é?jetton=EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+            "ton://é/transfer/",
         ] {
             assert!(
                 QrParser::new(text).destinations[0].r#type.is_none(),

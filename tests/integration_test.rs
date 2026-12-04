@@ -84,6 +84,7 @@ async fn production_example_qr_codes() {
     }
 }
 
+// The stablecoin examples are the docs QRs. The TON examples expire 2027-12-04 and need regenerating then.
 #[tokio::test]
 async fn staging_example_qr_codes() {
     let cases = [
@@ -224,6 +225,26 @@ async fn staging_example_qr_codes() {
             VerifyStatus::Unknown,
         ),
         (
+            "ton://transfer/EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by?jetton=EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs&branta_id=1gVqK%2BJEduLueAPOVVn%2FLwcfANIiPdU%2BhmruYrQcyHEPADC7oo%2BBOrJHQ6QUkekzakpKTtawdnGK4eR5GaNKndooVd2qbR2eOpC5tg%3D%3D&branta_secret=196d0478-3b6f-4214-84e6-3d01786bd367",
+            VerifyStatus::Match,
+        ),
+        (
+            "ton://transfer/UQDYzZmfsrGzhObKJUw4gzdeIxEai3jAFbiGKGwxvxHinf4K?jetton=EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs&branta_id=1gVqK%2BJEduLueAPOVVn%2FLwcfANIiPdU%2BhmruYrQcyHEPADC7oo%2BBOrJHQ6QUkekzakpKTtawdnGK4eR5GaNKndooVd2qbR2eOpC5tg%3D%3D&branta_secret=196d0478-3b6f-4214-84e6-3d01786bd367",
+            VerifyStatus::Tampered,
+        ),
+        (
+            "ton://transfer/EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by?jetton=EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+            VerifyStatus::Unknown,
+        ),
+        (
+            "ton://transfer/EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by?branta_id=1gVqK%2BJEduLueAPOVVn%2FLwcfANIiPdU%2BhmruYrQcyHEPADC7oo%2BBOrJHQ6QUkekzakpKTtawdnGK4eR5GaNKndooVd2qbR2eOpC5tg%3D%3D&branta_secret=196d0478-3b6f-4214-84e6-3d01786bd367",
+            VerifyStatus::Unknown,
+        ),
+        (
+            "EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by",
+            VerifyStatus::Unknown,
+        ),
+        (
             "H7yyW3Sf7DMRwpovc3DaAsJrkrZ7qxthwdxi45V1EgvA",
             VerifyStatus::Unknown,
         ),
@@ -339,6 +360,11 @@ const TRON_CONTRACT: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
 const TRON_RECIPIENT: &str = "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb";
 const TRON_SWAPPED: &str = "TD5gsCwxykWsLN9aPrq2TAfNjByuZKYp4E";
 
+/// The `ton://transfer` rail: the `jetton` master selects the destination type.
+const TON_MASTER: &str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+const TON_RECIPIENT: &str = "EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by";
+const TON_SWAPPED: &str = "UQDYzZmfsrGzhObKJUw4gzdeIxEai3jAFbiGKGwxvxHinf4K";
+
 fn encoded(value: &str) -> String {
     utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
 }
@@ -365,6 +391,14 @@ fn solana_uri(rail: &SolanaRail, recipient: &str, encrypted: &str, secret: &str)
 fn tron_uri(recipient: &str, encrypted: &str, secret: &str) -> String {
     format!(
         "tron:{recipient}?token={TRON_CONTRACT}&branta_id={}&branta_secret={}",
+        encoded(encrypted),
+        encoded(secret),
+    )
+}
+
+fn ton_uri(recipient: &str, encrypted: &str, secret: &str) -> String {
+    format!(
+        "ton://transfer/{recipient}?jetton={TON_MASTER}&branta_id={}&branta_secret={}",
         encoded(encrypted),
         encoded(secret),
     )
@@ -601,26 +635,70 @@ async fn staging_tron_round_trip() {
     assert_eq!(bare.status, VerifyStatus::Unknown);
 }
 
-/// TON still encrypts on add_payment. It has no verify URI.
+/// Live staging add_payment then verify for the `ton://transfer` rail.
 #[tokio::test]
-async fn staging_post_only_rails_encrypt() {
+async fn staging_ton_round_trip() {
     if skip_write() {
         return;
     }
     let svc = service(BrantaEnvironment::Staging);
-    let cases = [(
-        DestinationType::UsdtTon,
-        "EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by",
-    )];
-    for (destination_type, address) in cases {
-        let added = svc
-            .add_payment(&payment_for(&[(address, destination_type)]), None)
-            .await
-            .unwrap_or_else(|err| panic!("{destination_type:?} add_payment: {err}"));
-        let posted = &added.payment.destinations[0];
-        assert_eq!(posted.r#type, Some(destination_type));
-        assert_ne!(posted.value, address);
-    }
+    let added = svc
+        .add_payment(
+            &payment_for(&[(TON_RECIPIENT, DestinationType::UsdtTon)]),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("usdt_ton add_payment: {err}"));
+    let encrypted = &added.payment.destinations[0].value;
+    assert_eq!(
+        added.payment.destinations[0].r#type,
+        Some(DestinationType::UsdtTon)
+    );
+    assert_ne!(encrypted, TON_RECIPIENT);
+
+    let matched = svc
+        .verify(&ton_uri(TON_RECIPIENT, encrypted, &added.secret), None)
+        .await
+        .unwrap();
+    assert_eq!(matched.status, VerifyStatus::Match);
+    assert_eq!(matched.matched_destinations.len(), 1);
+    assert_eq!(
+        matched.matched_destinations[0].r#type,
+        Some(DestinationType::UsdtTon)
+    );
+    assert_eq!(matched.matched_destinations[0].value, TON_RECIPIENT);
+
+    let tampered = svc
+        .verify(&ton_uri(TON_SWAPPED, encrypted, &added.secret), None)
+        .await
+        .unwrap();
+    assert_eq!(tampered.status, VerifyStatus::Tampered);
+    assert!(!tampered.verify_url.contains('#'));
+
+    let no_branta = svc
+        .verify(
+            &format!("ton://transfer/{TON_RECIPIENT}?jetton={TON_MASTER}"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_branta.status, VerifyStatus::Unknown);
+
+    let no_jetton = svc
+        .verify(
+            &format!(
+                "ton://transfer/{TON_RECIPIENT}?branta_id={}&branta_secret={}",
+                encoded(encrypted),
+                encoded(&added.secret)
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_jetton.status, VerifyStatus::Unknown);
+
+    let bare = svc.verify(TON_RECIPIENT, None).await.unwrap();
+    assert_eq!(bare.status, VerifyStatus::Unknown);
 }
 
 #[tokio::test]
