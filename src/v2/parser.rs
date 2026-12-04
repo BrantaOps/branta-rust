@@ -1227,6 +1227,46 @@ mod tests {
     }
 
     #[test]
+    fn ton_does_not_bind_userinfo_port_host_case_or_dot_segments() {
+        let r = TON_RECIPIENT;
+        let other = "EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by";
+        let tail = format!("jetton={TON_MASTER}&branta_id=abc&branta_secret=1234");
+
+        // Positive control: the plain form binds usdt_ton with the recipient as the value.
+        let control = QrParser::new(&format!("ton://transfer/{r}?{tail}"));
+        assert_eq!(control.destination(), Some(r));
+        assert_eq!(
+            control.destinations[0].r#type,
+            Some(DestinationType::UsdtTon)
+        );
+        assert!(control.destinations[0].secret_key);
+        assert_eq!(
+            control.expected_secret_key_types,
+            vec![DestinationType::UsdtTon]
+        );
+
+        let forms = [
+            format!("ton://x@transfer/{r}?{tail}"),
+            format!("ton://{other}@transfer/{r}?{tail}"),
+            format!("ton://transfer@transfer/{r}?{tail}"),
+            format!("ton://transfer:80/{r}?{tail}"),
+            format!("ton://transfer:/{r}?{tail}"),
+            format!("ton://TRANSFER/{r}?{tail}"),
+            format!("ton://transfer/{other}/../{r}?{tail}"),
+            format!("ton://transfer/./{r}?{tail}"),
+            format!("ton://transfer/%45{}?{tail}", &r[1..]),
+        ];
+        for text in forms {
+            let parser = QrParser::new(&text);
+            assert!(parser.destinations[0].r#type.is_none(), "{text}");
+            assert!(parser.expected_secret_key_types.is_empty(), "{text}");
+            assert_eq!(parser.on_chain_encryption_text, "", "{text}");
+            assert_eq!(parser.on_chain_encryption_secret, "", "{text}");
+            assert!(!parser.destinations[0].secret_key, "{text}");
+        }
+    }
+
+    #[test]
     fn ton_query_values_are_percent_decoded_but_the_path_is_not() {
         let parser = QrParser::new(&format!(
             "ton://transfer/{TON_RECIPIENT}?jetton=%45QCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs&branta_id=a&branta_secret=b"
