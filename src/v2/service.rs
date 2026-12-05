@@ -2491,4 +2491,77 @@ mod tests {
             Ok(true)
         }
     }
+
+    /// Shared by every Branta SDK. Each case is the raw lookup body for a shared-key brand and what
+    /// the wallet must be able to read after verify. A null expectation means the field is absent.
+    const BRAND_LOOKUPS: &str = include_str!("../../tests/fixtures/brand-lookups.json");
+
+    fn expected_text(value: &serde_json::Value) -> Option<String> {
+        value.as_str().map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn verify_of_a_shared_key_brand_lookup_exposes_the_brand_and_the_parent() {
+        let fixture: serde_json::Value = serde_json::from_str(BRAND_LOOKUPS).unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 5);
+
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            // The same decode the HTTP client does.
+            let payments: Vec<Payment> = serde_json::from_value(case["response"].clone()).unwrap();
+            let result = service(ScriptedClient::payments(payments))
+                .verify(case["uri"].as_str().unwrap(), None)
+                .await
+                .unwrap();
+
+            assert_eq!(result.status, VerifyStatus::Match, "{name}");
+            assert_eq!(result.payments.len(), 1, "{name}");
+            let payment = &result.payments[0];
+            let expected = &case["expected"];
+
+            // The brand arrives as the main card, in the same fields as any platform.
+            assert_eq!(
+                payment.platform,
+                expected_text(&expected["platform"]),
+                "{name}"
+            );
+            assert_eq!(
+                payment.platform_logo_url,
+                expected_text(&expected["platformLogoUrl"]),
+                "{name}"
+            );
+            assert_eq!(
+                payment.platform_logo_light_url,
+                expected_text(&expected["platformLogoLightUrl"]),
+                "{name}"
+            );
+
+            let parent = &expected["parentPlatform"];
+            if parent.is_null() {
+                assert!(payment.parent_platform.is_none(), "{name}");
+            } else {
+                let actual = payment.parent_platform.as_ref().expect(name);
+                assert_eq!(actual.name, expected_text(&parent["name"]), "{name}");
+                assert_eq!(actual.logo_url, expected_text(&parent["logoUrl"]), "{name}");
+                assert_eq!(
+                    actual.logo_light_url,
+                    expected_text(&parent["logoLightUrl"]),
+                    "{name}"
+                );
+            }
+
+            // A lookup carries the brand as the platform, never as a separate brand.
+            assert!(payment.brand.is_none(), "{name}");
+            #[allow(deprecated)]
+            {
+                assert!(payment.child_platform.is_none(), "{name}");
+            }
+            assert_eq!(result.matched_destinations.len(), 1, "{name}");
+            assert_eq!(
+                result.matched_destinations[0].value, "bc1qgw3dzmhnyvcswc9r0v0z0ajtp8ulm4nuyeahwr",
+                "{name}"
+            );
+        }
+    }
 }
