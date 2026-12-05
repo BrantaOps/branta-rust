@@ -4,7 +4,7 @@ Rust SDK published on crates.io as `branta`. Consumers (wallets, platforms, pare
 
 ## Behavior contract
 
-What `verify` returns and how ERC-681, Solana Pay, `tron:`, and `ton://transfer` URIs are parsed: [Status rules](https://developer.branta.pro/setup/send/status-rules). Which rails encrypt with what key: [Encryption](https://developer.branta.pro/setup/receive/encryption). Send handling is on [Send](https://developer.branta.pro/setup/send), and the type list on [Destination types](https://developer.branta.pro/destination-types). Do not restate them here. Change the docs first, then the SDK.
+What `verify` returns and how native ETH, ERC-681, Solana Pay, `tron:`, and `ton://transfer` URIs are parsed: [Status rules](https://developer.branta.pro/setup/send/status-rules). Which rails encrypt with what key: [Encryption](https://developer.branta.pro/setup/receive/encryption). Send handling is on [Send](https://developer.branta.pro/setup/send), and the type list on [Destination types](https://developer.branta.pro/destination-types). Do not restate them here. Change the docs first, then the SDK.
 
 Invariants that break silently. Check them before you change `verify` or `addPayment`:
 
@@ -14,6 +14,7 @@ Invariants that break silently. Check them before you change `verify` or `addPay
 - A logo-domain mismatch throws. Every other lookup failure is a status.
 - `addPayment` encrypts a copy and leaves the caller's `Payment` unchanged.
 - The payment POST sends `X-Branta-SDK: <language>/<version>`. A GET never does. [SDK header](https://developer.branta.pro/tech/api/receive#sdk-header)
+- `tests/fixtures/native-eth-uris.json` is the native ETH URI vector list shared by every Branta SDK. Change a vector in all of them together.
 - Keep parity with every 4.x Branta SDK. A public method added or changed here is mirrored in each of them.
 
 ## Rust specifics
@@ -42,7 +43,7 @@ Invariants that break silently. Check them before you change `verify` or `addPay
 - Build: `cargo build`
 - Test: `cargo test`
 - Live integration tests: `BRANTA_RUN_INTEGRATION=1 cargo test --test integration_test`
-- Live staging write tests: `BRANTA_RUN_INTEGRATION=1 BRANTA_API_KEY=… cargo test --test integration_test staging_`. This runs `staging_bitcoin_round_trip`, `staging_evm_round_trip`, `staging_solana_round_trip`, `staging_tron_round_trip`, `staging_ton_round_trip`, and `staging_live_combos`, plus the read-only `staging_example_qr_codes`.
+- Live staging write tests: `BRANTA_RUN_INTEGRATION=1 BRANTA_API_KEY=… cargo test --test integration_test staging_`. This runs `staging_bitcoin_round_trip`, `staging_evm_round_trip`, `staging_solana_round_trip`, `staging_tron_round_trip`, `staging_ton_round_trip`, `staging_eth_round_trip`, and `staging_live_combos`, plus the read-only `staging_example_qr_codes`.
 - Lint: `cargo clippy --all-targets -- -D warnings`
 - Format: `cargo fmt --check`
 - Release: bump `version` in `Cargo.toml`, add a `CHANGELOG.md` entry, `cargo publish`, then tag the release commit `vX.Y.Z` and push the tag. Do not publish until asked.

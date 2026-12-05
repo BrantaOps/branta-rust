@@ -24,6 +24,7 @@ pub(crate) struct QrParser {
     pub on_chain_encryption_secret: String,
     pub has_unverifiable_instruction: bool,
     /// Destination types this scan may decrypt.
+    /// Native ETH, `ethereum:<address>@1`, sets `EthEthereum`.
     /// ERC-681 sets one type from the chain id and token contract.
     /// Solana Pay sets one type from the `spl-token` mint.
     /// `tron:` sets one type from the `token` contract.
@@ -58,7 +59,7 @@ impl QrParser {
             "ethereum" | "solana" | "tron" | "ton"
         ) {
             let transfer = match scheme_lower.as_str() {
-                "ethereum" => parse_erc681(&text),
+                "ethereum" => parse_ethereum(&text),
                 "solana" => parse_solana_pay(&text),
                 "tron" => parse_tron(&text),
                 _ => parse_ton(&text),
@@ -252,6 +253,42 @@ fn erc681_path(text: &str) -> &str {
     path.strip_prefix('/').unwrap_or(path)
 }
 
+/// The raw text split once, the same way in every Branta SDK: after the first `:`, cut at the
+/// first `#`, then split at the first `?`. Nothing is decoded or normalized, so the shape checks
+/// do not depend on a URL library.
+fn split_raw(text: &str) -> (&str, &str) {
+    let after_scheme = text.split_once(':').map(|(_, after)| after).unwrap_or("");
+    let before_fragment = after_scheme.split('#').next().unwrap_or("");
+    before_fragment
+        .split_once('?')
+        .unwrap_or((before_fragment, ""))
+}
+
+/// Percent-decodes `value`, or returns it as written when it is not valid percent-encoded UTF-8.
+fn decode_or_as_written(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let well_formed = bytes.iter().enumerate().all(|(i, byte)| {
+        *byte != b'%'
+            || (bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
+    });
+    if !well_formed {
+        return value.to_string();
+    }
+    match percent_decode_str(value).decode_utf8() {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => value.to_string(),
+    }
+}
+
+/// True when a raw query has `key`, in any letter case, with any value, even empty or malformed.
+fn has_query_key(query: &str, key: &str) -> bool {
+    query.split('&').any(|part| {
+        let raw_key = part.split('=').next().unwrap_or("");
+        decode_or_as_written(raw_key).to_lowercase() == key
+    })
+}
+
 /// `0x` or `0X` followed by 40 hex digits.
 fn is_evm_address(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -259,6 +296,40 @@ fn is_evm_address(value: &str) -> bool {
         && bytes[0] == b'0'
         && (bytes[1] == b'x' || bytes[1] == b'X')
         && bytes[2..].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// The recipient when `path` is exactly `<0x address>@1`: a lowercase `0x`, 40 hex digits in any
+/// case, and `@1`. `0X` is not native.
+fn native_eth_recipient(path: &str) -> Option<&str> {
+    let recipient = path.strip_suffix("@1")?;
+    let bytes = recipient.as_bytes();
+    (bytes.len() == 42
+        && recipient.starts_with("0x")
+        && bytes[2..].iter().all(u8::is_ascii_hexdigit))
+    .then_some(recipient)
+}
+
+/// `ethereum:` is either a native transfer or an ERC-681 token transfer. The two are told apart by
+/// the raw path: a path of exactly `<0x address>@1` is native and is decided there, native or not
+/// bound, and never reaches the token parser.
+fn parse_ethereum(text: &str) -> Option<(DestinationType, String)> {
+    let (path, query) = split_raw(text);
+    match native_eth_recipient(path) {
+        Some(recipient) => parse_native_eth(recipient, query),
+        None => parse_erc681(text),
+    }
+}
+
+/// Native ETH, `ethereum:<recipient>@1`. The chain id is part of the type and there is no contract
+/// or function. The shape is checked on the raw text, so a function (`/transfer`), a leading
+/// slash, `;` parameters, an ENS name, a percent-encoded character, and any other chain are not
+/// bound. An `address` query key is not bound either: the recipient is the path, and a wallet
+/// might read that key as the recipient.
+fn parse_native_eth(recipient: &str, query: &str) -> Option<(DestinationType, String)> {
+    if has_query_key(query, "address") {
+        return None;
+    }
+    Some((DestinationType::EthEthereum, recipient.to_string()))
 }
 
 /// ERC-681 token transfer. The chain id and contract select one destination type.
@@ -354,9 +425,8 @@ fn is_ton_address(value: &str) -> bool {
 /// one destination type. `transfer` is the host and the recipient is the whole path, so any other
 /// shape is not bound. A missing `jetton` is a native Toncoin transfer, which is not bound.
 fn parse_ton(text: &str) -> Option<(DestinationType, String)> {
-    let after = text.split_once(':').map(|(_, after)| after).unwrap_or("");
-    let rest = after.strip_prefix("//transfer/")?;
-    let recipient = rest.split(['?', '#']).next().unwrap_or("");
+    let (path, _) = split_raw(text);
+    let recipient = path.strip_prefix("//transfer/")?;
     if !is_ton_address(recipient) {
         return None;
     }
@@ -1103,6 +1173,133 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// Shared by every Branta SDK. Each SDK keeps a copy and must agree on every vector.
+    const NATIVE_ETH_VECTORS: &str = include_str!("../../tests/fixtures/native-eth-uris.json");
+
+    fn native_eth_vectors() -> Vec<serde_json::Value> {
+        let fixture: serde_json::Value = serde_json::from_str(NATIVE_ETH_VECTORS).unwrap();
+        fixture["vectors"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn native_eth_fixture_has_the_expected_vectors() {
+        let vectors = native_eth_vectors();
+        assert_eq!(vectors.len(), 38);
+        let bound = vectors.iter().filter(|v| v["bound"] == true).count();
+        assert_eq!(bound, 10);
+    }
+
+    #[test]
+    fn native_eth_bound_vectors_bind_the_recipient_as_written() {
+        for vector in native_eth_vectors().iter().filter(|v| v["bound"] == true) {
+            let name = vector["name"].as_str().unwrap();
+            let parser = QrParser::new(vector["uri"].as_str().unwrap());
+            let address = vector["address"].as_str().unwrap();
+            let label = format!("nativeEth_bound_{name}");
+
+            assert_eq!(
+                parser.destinations,
+                vec![QrDestination {
+                    value: address.to_string(),
+                    r#type: Some(DestinationType::EthEthereum),
+                    secret_key: true,
+                }],
+                "{label}"
+            );
+            assert_eq!(
+                parser.expected_secret_key_types,
+                vec![DestinationType::EthEthereum],
+                "{label}"
+            );
+            assert_eq!(
+                parser.on_chain_encryption_text,
+                vector["id"].as_str().unwrap_or(""),
+                "{label}"
+            );
+            assert_eq!(
+                parser.on_chain_encryption_secret,
+                vector["secret"].as_str().unwrap_or(""),
+                "{label}"
+            );
+            assert!(!parser.has_unverifiable_instruction, "{label}");
+        }
+    }
+
+    #[test]
+    fn native_eth_not_bound_vectors_bind_nothing() {
+        for vector in native_eth_vectors().iter().filter(|v| v["bound"] != true) {
+            let name = vector["name"].as_str().unwrap();
+            let parser = QrParser::new(vector["uri"].as_str().unwrap());
+            let label = format!("nativeEth_notBound_{name}");
+
+            assert!(parser.expected_secret_key_types.is_empty(), "{label}");
+            assert_eq!(parser.on_chain_encryption_text, "", "{label}");
+            assert_eq!(parser.on_chain_encryption_secret, "", "{label}");
+            assert!(parser.destinations.iter().all(|d| !d.secret_key), "{label}");
+            assert!(
+                parser
+                    .destinations
+                    .iter()
+                    .all(|d| d.r#type != Some(DestinationType::EthEthereum)),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_eth_does_not_change_token_transfers() {
+        let recipient = "0x278297528c32eCa01295B0d2135984d3442ec963";
+        let rail = &crate::enums::EVM_TOKEN_RAILS[0];
+        let parser = QrParser::new(&format!(
+            "ethereum:{}@{}/transfer?address={recipient}&uint256=1&branta_id=abc&branta_secret=sec",
+            rail.contract, rail.chain_id
+        ));
+        assert_eq!(
+            parser.destinations,
+            vec![QrDestination {
+                value: recipient.to_string(),
+                r#type: Some(rail.destination_type),
+                secret_key: true,
+            }]
+        );
+        assert_eq!(
+            parser.expected_secret_key_types,
+            vec![rail.destination_type]
+        );
+    }
+
+    #[test]
+    fn a_token_uri_never_binds_the_native_rail() {
+        for rail in crate::enums::EVM_TOKEN_RAILS {
+            let parser = QrParser::new(&format!(
+                "ethereum:{}@{}/transfer?address=0x278297528c32eCa01295B0d2135984d3442ec963&branta_id=abc&branta_secret=sec",
+                rail.contract, rail.chain_id
+            ));
+            let label = format!("{:?}", rail.destination_type);
+            assert!(
+                !parser
+                    .expected_secret_key_types
+                    .contains(&DestinationType::EthEthereum),
+                "{label}"
+            );
+            assert!(
+                parser
+                    .destinations
+                    .iter()
+                    .all(|d| d.r#type != Some(DestinationType::EthEthereum)),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_raw_cuts_the_fragment_then_the_query() {
+        assert_eq!(split_raw("a:b?c=1#d?e"), ("b", "c=1"));
+        assert_eq!(split_raw("a:b#c?d"), ("b", ""));
+        assert_eq!(split_raw("a:b"), ("b", ""));
+        assert_eq!(split_raw("a:b?c?d"), ("b", "c?d"));
     }
 
     const TON_MASTER: &str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";

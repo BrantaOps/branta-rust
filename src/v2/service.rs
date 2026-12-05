@@ -591,6 +591,7 @@ fn destination_type_name(r#type: Option<DestinationType>) -> String {
         Some(DestinationType::UsdcBase) => "usdc_base",
         Some(DestinationType::UsdtArbitrum) => "usdt_arbitrum",
         Some(DestinationType::UsdcArbitrum) => "usdc_arbitrum",
+        Some(DestinationType::EthEthereum) => "eth_ethereum",
         None => "unknown",
     }
     .to_string()
@@ -1998,6 +1999,264 @@ mod tests {
             assert_eq!(result.status, VerifyStatus::Unknown, "{address}");
             assert!(!result.verify_url.contains('#'));
         }
+    }
+
+    // Native ETH. A test address that no other table in this module uses.
+    const ETH_ADDRESS: &str = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F";
+    const ETH_SWAPPED: &str = "0x2546BcD3c84621e976D8185a91A922aE77ECEc30";
+
+    /// Records every lookup id and returns `payments` for each of them.
+    struct GetRecorder {
+        payments: Vec<Payment>,
+        gets: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl BrantaClientTrait for GetRecorder {
+        async fn get_payments<'a>(
+            &'a self,
+            destination_value: &'a str,
+            _options: Option<&'a BrantaApiOptions>,
+        ) -> Result<Vec<Payment>, BrantaError> {
+            self.gets
+                .lock()
+                .unwrap()
+                .push(destination_value.to_string());
+            Ok(self.payments.clone())
+        }
+
+        async fn post_payment<'a>(
+            &'a self,
+            payment: Payment,
+            _options: Option<&'a BrantaApiOptions>,
+        ) -> Result<Option<Payment>, BrantaError> {
+            Ok(Some(payment))
+        }
+
+        async fn is_api_key_valid<'a>(
+            &'a self,
+            _options: Option<&'a BrantaApiOptions>,
+        ) -> Result<bool, BrantaError> {
+            Ok(true)
+        }
+    }
+
+    fn recording_get_service(
+        payments: Vec<Payment>,
+    ) -> (BrantaService, std::sync::Arc<Mutex<Vec<String>>>) {
+        let gets = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let svc = BrantaService::with_deps(
+            BrantaApiOptions::new(BrantaEnvironment::Staging),
+            Box::new(GetRecorder {
+                payments,
+                gets: gets.clone(),
+            }),
+            Box::new(AesEncryptionService),
+            Box::new(FixedSecret),
+        );
+        (svc, gets)
+    }
+
+    /// `ethereum:<recipient>@1?<extra>branta_id=..&branta_secret=..`
+    fn eth_uri(recipient: &str, encrypted: &str, secret: &str, extra: &str, chain: &str) -> String {
+        format!(
+            "ethereum:{recipient}{chain}?{extra}branta_id={}&branta_secret={secret}",
+            utf8_percent_encode(encrypted, PATH_SEGMENT)
+        )
+    }
+
+    fn native_eth_uri(recipient: &str, encrypted: &str) -> String {
+        eth_uri(
+            recipient,
+            encrypted,
+            SECRET,
+            "value=1000000000000000000&",
+            "@1",
+        )
+    }
+
+    fn eth_payment() -> (Payment, String) {
+        let (payment, cipher) = payment_of(&[(DestinationType::EthEthereum, ETH_ADDRESS)]);
+        (payment, cipher[0].clone())
+    }
+
+    #[tokio::test]
+    async fn native_eth_uri_matches_and_looks_up_the_ciphertext_id_only() {
+        let (payment, cipher) = eth_payment();
+        let (svc, gets) = recording_get_service(vec![payment]);
+        let result = svc
+            .verify(&native_eth_uri(ETH_ADDRESS, &cipher), None)
+            .await
+            .unwrap();
+        assert_eq!(result.status, VerifyStatus::Match);
+        assert_eq!(result.matched_destinations.len(), 1);
+        assert_eq!(
+            result.matched_destinations[0].r#type,
+            Some(DestinationType::EthEthereum)
+        );
+        assert_eq!(result.matched_destinations[0].value, ETH_ADDRESS);
+        assert!(!result.matched_destinations[0].is_encrypted);
+        assert!(result.verify_url.contains("#k-zk-0="));
+
+        // The lookup sends the ciphertext id only. The address and the secret never reach the client.
+        let gets = gets.lock().unwrap();
+        assert_eq!(gets.len(), 1);
+        assert_eq!(gets[0], cipher);
+        let sent = gets.join("|").to_lowercase();
+        assert!(!sent.contains(&ETH_ADDRESS.to_lowercase()));
+        assert!(!sent.contains(&SECRET.to_lowercase()));
+    }
+
+    #[tokio::test]
+    async fn native_eth_amount_and_gas_are_not_bound() {
+        for extra in [
+            "",
+            "value=999999&",
+            "gas=21000&",
+            "gasLimit=1&",
+            "gasPrice=1&",
+            "uint256=1&",
+        ] {
+            let (payment, cipher) = eth_payment();
+            let qr = eth_uri(ETH_ADDRESS, &cipher, SECRET, extra, "@1");
+            let result = verify_transfer(payment, &qr).await;
+            assert_eq!(result.status, VerifyStatus::Match, "{extra}");
+            assert_eq!(result.matched_destinations.len(), 1, "{extra}");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_eth_recipient_differing_only_by_case_is_a_match() {
+        for scanned in [
+            ETH_ADDRESS.to_ascii_lowercase(),
+            format!("0x{}", ETH_ADDRESS[2..].to_ascii_uppercase()),
+        ] {
+            let (payment, cipher) = eth_payment();
+            let result = verify_transfer(payment, &native_eth_uri(&scanned, &cipher)).await;
+            assert_eq!(result.status, VerifyStatus::Match, "{scanned}");
+            assert_eq!(result.matched_destinations[0].value, ETH_ADDRESS);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_eth_swapped_recipient_is_tampered() {
+        let (payment, cipher) = eth_payment();
+        let result = verify_transfer(payment, &native_eth_uri(ETH_SWAPPED, &cipher)).await;
+        assert_eq!(result.status, VerifyStatus::Tampered);
+        assert!(result.payments.is_empty());
+        assert!(result.matched_destinations.is_empty());
+        assert!(!result.verify_url.contains('#'));
+    }
+
+    #[tokio::test]
+    async fn native_eth_scheme_and_keys_match_case_insensitively() {
+        let (payment, cipher) = eth_payment();
+        let qr =
+            format!("ETHEREUM:{ETH_ADDRESS}@1?VALUE=1&Branta_Id={cipher}&BRANTA_SECRET={SECRET}");
+        let result = verify_transfer(payment, &qr).await;
+        assert_eq!(result.status, VerifyStatus::Match);
+    }
+
+    #[tokio::test]
+    async fn native_eth_scan_decrypts_only_the_native_rail() {
+        let (payment, cipher) = payment_of(&[
+            (DestinationType::EthEthereum, ETH_ADDRESS),
+            (DestinationType::UsdtEthereum, ETH_ADDRESS),
+        ]);
+        let token_cipher = payment.destinations[1].value.clone();
+        let result = verify_transfer(payment, &native_eth_uri(ETH_ADDRESS, &cipher[0])).await;
+        assert_eq!(result.status, VerifyStatus::Match);
+        assert_eq!(result.matched_destinations.len(), 1);
+        assert_eq!(
+            result.matched_destinations[0].r#type,
+            Some(DestinationType::EthEthereum)
+        );
+        let dests = &result.payments[0].destinations;
+        assert!(!dests[0].is_encrypted);
+        assert!(dests[1].is_encrypted);
+        assert_eq!(dests[1].value, token_cipher);
+    }
+
+    #[tokio::test]
+    async fn native_eth_scan_when_only_another_rail_is_posted_is_unknown() {
+        let (payment, cipher) = payment_of(&[(DestinationType::UsdtEthereum, ETH_ADDRESS)]);
+        let result = verify_transfer(payment, &native_eth_uri(ETH_ADDRESS, &cipher[0])).await;
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert!(result.matched_destinations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_token_scan_does_not_decrypt_the_native_rail() {
+        let (payment, cipher) = payment_of(&[(DestinationType::EthEthereum, DEPOSIT)]);
+        let qr = transfer_uri(DestinationType::UsdtEthereum, DEPOSIT, &cipher[0], SECRET);
+        let result = verify_transfer(payment, &qr).await;
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert!(result.matched_destinations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_eth_forms_that_do_not_bind_are_unknown_without_a_lookup() {
+        let e = ETH_ADDRESS;
+        let c = "encrypted-eth-address";
+        let inputs = [
+            ("no chain id", eth_uri(e, c, SECRET, "", "")),
+            ("another chain", eth_uri(e, c, SECRET, "", "@137")),
+            ("zero-padded chain id", eth_uri(e, c, SECRET, "", "@01")),
+            ("a function", eth_uri(e, c, SECRET, "", "@1/transfer")),
+            (
+                "an address parameter",
+                eth_uri(e, c, SECRET, &format!("address={ETH_SWAPPED}&"), "@1"),
+            ),
+            ("an ENS name", eth_uri("vitalik.eth", c, SECRET, "", "@1")),
+            (
+                "a pay- prefix",
+                eth_uri(&format!("pay-{e}"), c, SECRET, "", "@1"),
+            ),
+            ("no Branta params", format!("ethereum:{e}@1?value=1")),
+            ("a bare address", e.to_string()),
+        ];
+        for (name, qr) in inputs {
+            let (svc, gets) = recording_get_service(vec![eth_payment().0]);
+            let result = svc.verify(&qr, None).await.unwrap();
+            assert_eq!(result.status, VerifyStatus::Unknown, "{name}");
+            assert!(result.payments.is_empty(), "{name}");
+            assert!(gets.lock().unwrap().is_empty(), "{name}: made a lookup");
+        }
+    }
+
+    #[tokio::test]
+    async fn add_payment_encrypts_native_eth_with_the_secret_and_never_posts_the_address() {
+        let (svc, posts) = {
+            let posts = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let svc = BrantaService::with_deps(
+                BrantaApiOptions::new(BrantaEnvironment::Staging),
+                Box::new(PostRecorder(posts.clone())),
+                Box::new(AesEncryptionService),
+                Box::new(PolygonSecret),
+            );
+            (svc, posts)
+        };
+        let caller = crate::PaymentBuilder::new()
+            .add_destination(ETH_ADDRESS, Some(DestinationType::EthEthereum))
+            .build();
+        let result = svc.add_payment(&caller, None).await.unwrap();
+        assert_eq!(result.secret, "polygon-secret");
+        assert_eq!(caller.destinations[0].value, ETH_ADDRESS);
+
+        let posted = posts.lock().unwrap()[0].clone();
+        assert_eq!(
+            posted.destinations[0].r#type,
+            Some(DestinationType::EthEthereum)
+        );
+        assert_ne!(posted.destinations[0].value, ETH_ADDRESS);
+        assert_eq!(
+            crate::v2::encryption::decrypt(&posted.destinations[0].value, "polygon-secret")
+                .unwrap(),
+            ETH_ADDRESS
+        );
+        // The request body carries the ciphertext and never the address, in any letter case.
+        let body = serde_json::to_string(&posted).unwrap().to_lowercase();
+        assert!(!body.contains(&ETH_ADDRESS.to_lowercase()));
     }
 
     #[tokio::test]
