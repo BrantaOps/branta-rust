@@ -48,6 +48,8 @@ pub enum DestinationType {
     UsdcBase,
     UsdtArbitrum,
     UsdcArbitrum,
+    /// Native ETH on Ethereum mainnet, `ethereum:<address>@1`.
+    EthEthereum,
 }
 
 /// An ERC-681 `ethereum:<contract>@<chainId>/transfer` rail.
@@ -212,8 +214,10 @@ pub(crate) fn is_ton_type(r#type: DestinationType) -> bool {
 }
 
 /// Address rails `add_payment` encrypts with one UUID secret.
+/// Native ETH has no token contract, so the chain id alone selects it.
 pub(crate) fn is_secret_key_address_type(r#type: DestinationType) -> bool {
     r#type == DestinationType::BitcoinAddress
+        || r#type == DestinationType::EthEthereum
         || EVM_TOKEN_RAILS
             .iter()
             .any(|rail| rail.destination_type == r#type)
@@ -280,8 +284,9 @@ mod tests {
             (DestinationType::UsdcBase, "\"usdc_base\""),
             (DestinationType::UsdtArbitrum, "\"usdt_arbitrum\""),
             (DestinationType::UsdcArbitrum, "\"usdc_arbitrum\""),
+            (DestinationType::EthEthereum, "\"eth_ethereum\""),
         ];
-        assert_eq!(cases.len(), 18);
+        assert_eq!(cases.len(), 19);
         for (variant, expected) in cases {
             let json = serde_json::to_string(&variant).unwrap();
             assert_eq!(json, expected);
@@ -454,8 +459,24 @@ mod tests {
     }
 
     #[test]
+    fn eth_ethereum_is_native_and_not_a_token_rail() {
+        assert_eq!(
+            serde_json::to_string(&DestinationType::EthEthereum).unwrap(),
+            "\"eth_ethereum\""
+        );
+        assert!(is_secret_key_address_type(DestinationType::EthEthereum));
+        for rail in EVM_TOKEN_RAILS {
+            assert_ne!(rail.destination_type, DestinationType::EthEthereum);
+        }
+        assert!(!is_solana_type(DestinationType::EthEthereum));
+        assert!(!is_tron_type(DestinationType::EthEthereum));
+        assert!(!is_ton_type(DestinationType::EthEthereum));
+    }
+
+    #[test]
     fn secret_key_helper_covers_bitcoin_and_every_verified_rail() {
         assert!(is_secret_key_address_type(DestinationType::BitcoinAddress));
+        assert!(is_secret_key_address_type(DestinationType::EthEthereum));
         for rail in EVM_TOKEN_RAILS {
             assert!(is_secret_key_address_type(rail.destination_type));
         }

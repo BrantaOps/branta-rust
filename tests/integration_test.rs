@@ -47,6 +47,25 @@ async fn check(environment: BrantaEnvironment, qr: &str, status: VerifyStatus) {
     }
 }
 
+/// A `match` that binds exactly one destination type: the one that was scanned.
+async fn check_binds_only(
+    environment: BrantaEnvironment,
+    qr: &str,
+    destination_type: DestinationType,
+) {
+    if skip_integration() {
+        return;
+    }
+    let result = service(environment).verify(qr, None).await.unwrap();
+    assert_eq!(result.status, VerifyStatus::Match, "{qr}");
+    assert_eq!(result.matched_destinations.len(), 1, "{qr}");
+    assert_eq!(
+        result.matched_destinations[0].r#type,
+        Some(destination_type),
+        "{qr}"
+    );
+}
+
 #[tokio::test]
 async fn production_example_qr_codes() {
     let cases = [
@@ -252,10 +271,38 @@ async fn staging_example_qr_codes() {
             "0x278297528c32eCa01295B0d2135984d3442ec963",
             VerifyStatus::Unknown,
         ),
+        (
+            "ethereum:0x2222222222222222222222222222222222222222@1?value=10000000000000000&branta_id=5S1FWw40XxU%2FX05OI53OqGfKyOMJnLg6qqMqfCB8M8Bc1a%2B6FXhuKSeEcwr5S5w9LSGhoQqD%2FQN7NGNIeUYi%2FGU0HfpH7w%3D%3D&branta_secret=fd040b80-ffee-4407-ac47-2265b230e5cc",
+            VerifyStatus::Tampered,
+        ),
+        (
+            "ethereum:0x278297528c32eCa01295B0d2135984d3442ec963@1?value=10000000000000000",
+            VerifyStatus::Unknown,
+        ),
+        (
+            "ethereum:0x278297528c32eCa01295B0d2135984d3442ec963?value=10000000000000000&branta_id=5S1FWw40XxU%2FX05OI53OqGfKyOMJnLg6qqMqfCB8M8Bc1a%2B6FXhuKSeEcwr5S5w9LSGhoQqD%2FQN7NGNIeUYi%2FGU0HfpH7w%3D%3D&branta_secret=fd040b80-ffee-4407-ac47-2265b230e5cc",
+            VerifyStatus::Unknown,
+        ),
+        (
+            "ethereum:0x278297528c32eCa01295B0d2135984d3442ec963@1?address=0x2222222222222222222222222222222222222222&value=10000000000000000&branta_id=5S1FWw40XxU%2FX05OI53OqGfKyOMJnLg6qqMqfCB8M8Bc1a%2B6FXhuKSeEcwr5S5w9LSGhoQqD%2FQN7NGNIeUYi%2FGU0HfpH7w%3D%3D&branta_secret=fd040b80-ffee-4407-ac47-2265b230e5cc",
+            VerifyStatus::Unknown,
+        ),
+        (
+            "0x278297528c32eCa01295B0d2135984d3442ec963",
+            VerifyStatus::Unknown,
+        ),
     ];
     for (qr, status) in cases {
         check(BrantaEnvironment::Staging, qr, status).await;
     }
+
+    // Native ETH (expires 2027-12-04): a match must bind `eth_ethereum` and nothing else.
+    check_binds_only(
+        BrantaEnvironment::Staging,
+        "ethereum:0x278297528c32eCa01295B0d2135984d3442ec963@1?value=10000000000000000&branta_id=5S1FWw40XxU%2FX05OI53OqGfKyOMJnLg6qqMqfCB8M8Bc1a%2B6FXhuKSeEcwr5S5w9LSGhoQqD%2FQN7NGNIeUYi%2FGU0HfpH7w%3D%3D&branta_secret=fd040b80-ffee-4407-ac47-2265b230e5cc",
+        DestinationType::EthEthereum,
+    )
+    .await;
 }
 
 /// One EVM stablecoin rail: chain id plus token contract select the destination type.
@@ -365,6 +412,10 @@ const TON_MASTER: &str = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
 const TON_RECIPIENT: &str = "EQDtFpEwcFAEcRe5mLVh2N6C0y-_tur3BYOM93pEZPw390by";
 const TON_SWAPPED: &str = "UQDYzZmfsrGzhObKJUw4gzdeIxEai3jAFbiGKGwxvxHinf4K";
 
+/// Native ETH: `ethereum:<address>@1`. The chain id alone selects the type.
+const ETH_DEPOSIT: &str = "0x278297528c32eCa01295B0d2135984d3442ec963";
+const ETH_SWAPPED: &str = "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B";
+
 fn encoded(value: &str) -> String {
     utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
 }
@@ -399,6 +450,14 @@ fn tron_uri(recipient: &str, encrypted: &str, secret: &str) -> String {
 fn ton_uri(recipient: &str, encrypted: &str, secret: &str) -> String {
     format!(
         "ton://transfer/{recipient}?jetton={TON_MASTER}&branta_id={}&branta_secret={}",
+        encoded(encrypted),
+        encoded(secret),
+    )
+}
+
+fn eth_uri(recipient: &str, encrypted: &str, secret: &str) -> String {
+    format!(
+        "ethereum:{recipient}@1?value=1000000000000000000&branta_id={}&branta_secret={}",
         encoded(encrypted),
         encoded(secret),
     )
@@ -698,6 +757,68 @@ async fn staging_ton_round_trip() {
     assert_eq!(no_jetton.status, VerifyStatus::Unknown);
 
     let bare = svc.verify(TON_RECIPIENT, None).await.unwrap();
+    assert_eq!(bare.status, VerifyStatus::Unknown);
+}
+
+/// Live staging add_payment then verify for native ETH.
+#[tokio::test]
+async fn staging_eth_round_trip() {
+    if skip_write() {
+        return;
+    }
+    let svc = service(BrantaEnvironment::Staging);
+    let added = svc
+        .add_payment(
+            &payment_for(&[(ETH_DEPOSIT, DestinationType::EthEthereum)]),
+            None,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("eth_ethereum add_payment: {err}"));
+    let encrypted = &added.payment.destinations[0].value;
+    assert_eq!(
+        added.payment.destinations[0].r#type,
+        Some(DestinationType::EthEthereum)
+    );
+    assert_ne!(encrypted, ETH_DEPOSIT);
+
+    let matched = svc
+        .verify(&eth_uri(ETH_DEPOSIT, encrypted, &added.secret), None)
+        .await
+        .unwrap();
+    assert_eq!(matched.status, VerifyStatus::Match);
+    assert_eq!(matched.matched_destinations.len(), 1);
+    assert_eq!(
+        matched.matched_destinations[0].r#type,
+        Some(DestinationType::EthEthereum)
+    );
+    assert_eq!(matched.matched_destinations[0].value, ETH_DEPOSIT);
+
+    let lower = svc
+        .verify(
+            &eth_uri(&ETH_DEPOSIT.to_ascii_lowercase(), encrypted, &added.secret),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(lower.status, VerifyStatus::Match);
+
+    let tampered = svc
+        .verify(&eth_uri(ETH_SWAPPED, encrypted, &added.secret), None)
+        .await
+        .unwrap();
+    assert_eq!(tampered.status, VerifyStatus::Tampered);
+    assert!(!tampered.verify_url.contains('#'));
+
+    let no_branta = svc
+        .verify(
+            &format!("ethereum:{ETH_DEPOSIT}@1?value=1000000000000000000"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_branta.status, VerifyStatus::Unknown);
+
+    let bare = svc.verify(ETH_DEPOSIT, None).await.unwrap();
     assert_eq!(bare.status, VerifyStatus::Unknown);
 }
 
