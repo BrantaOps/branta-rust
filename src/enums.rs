@@ -34,6 +34,7 @@ pub enum DestinationType {
     Bolt11,
     ArkAddress,
     SilentPayment,
+    SparkInvoice,
     UsdtPolygon,
     UsdcPolygon,
     UsdtEthereum,
@@ -270,6 +271,7 @@ mod tests {
             (DestinationType::Bolt11, "\"bolt11\""),
             (DestinationType::ArkAddress, "\"ark_address\""),
             (DestinationType::SilentPayment, "\"silent_payment\""),
+            (DestinationType::SparkInvoice, "\"spark_invoice\""),
             (DestinationType::UsdtPolygon, "\"usdt_polygon\""),
             (DestinationType::UsdcPolygon, "\"usdc_polygon\""),
             (DestinationType::UsdtEthereum, "\"usdt_ethereum\""),
@@ -286,7 +288,7 @@ mod tests {
             (DestinationType::UsdcArbitrum, "\"usdc_arbitrum\""),
             (DestinationType::EthEthereum, "\"eth_ethereum\""),
         ];
-        assert_eq!(cases.len(), 19);
+        assert_eq!(cases.len(), 20);
         for (variant, expected) in cases {
             let json = serde_json::to_string(&variant).unwrap();
             assert_eq!(json, expected);
@@ -492,5 +494,6 @@ mod tests {
         assert!(!is_secret_key_address_type(DestinationType::Bolt11));
         assert!(!is_secret_key_address_type(DestinationType::ArkAddress));
         assert!(!is_secret_key_address_type(DestinationType::SilentPayment));
+        assert!(!is_secret_key_address_type(DestinationType::SparkInvoice));
     }
 }
