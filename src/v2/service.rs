@@ -577,6 +577,7 @@ fn destination_type_name(r#type: Option<DestinationType>) -> String {
         Some(DestinationType::Bolt11) => "bolt11",
         Some(DestinationType::ArkAddress) => "ark_address",
         Some(DestinationType::SilentPayment) => "silent_payment",
+        Some(DestinationType::SparkInvoice) => "spark_invoice",
         Some(DestinationType::UsdtPolygon) => "usdt_polygon",
         Some(DestinationType::UsdcPolygon) => "usdc_polygon",
         Some(DestinationType::UsdtEthereum) => "usdt_ethereum",
@@ -2563,5 +2564,229 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    fn spark_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../tests/fixtures/spark-invoices.json")).unwrap()
+    }
+
+    fn spark_crypto(index: usize) -> (String, String, String) {
+        let fixture = spark_fixture();
+        let vector = &fixture["crypto"][index];
+        (
+            vector["invoice"].as_str().unwrap().to_string(),
+            vector["secret"].as_str().unwrap().to_string(),
+            vector["lookupValue"].as_str().unwrap().to_string(),
+        )
+    }
+
+    const SPARK_ADDRESS: &str =
+        "spark1pgssyuuuhnrrdjswal5c3s3rafw9w3y5dd4cjy3duxlf7hjzkp0rqx6dj6mrhu";
+
+    #[tokio::test]
+    async fn add_payment_spark_invoice_posts_the_derived_key_ciphertext() {
+        let (invoice, _secret, lookup) = spark_crypto(0);
+        let (svc, posts) = recording_service();
+        let payment = crate::PaymentBuilder::new()
+            .add_destination(&invoice, Some(DestinationType::SparkInvoice))
+            .set_ttl(3600)
+            .build();
+
+        svc.add_payment(&payment, None).await.unwrap();
+
+        let posted = posts.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(
+            posted[0].destinations[0].r#type,
+            Some(DestinationType::SparkInvoice)
+        );
+        assert_eq!(posted[0].destinations[0].value, lookup);
+        let body = serde_json::to_string(&posted[0]).unwrap();
+        assert!(!body.contains(&invoice));
+        assert!(!body.contains(&invoice[..40]));
+        assert_eq!(payment.destinations[0].value, invoice);
+    }
+
+    #[tokio::test]
+    async fn add_payment_spark_invoice_without_type_is_detected_and_encrypted() {
+        let (invoice, _secret, lookup) = spark_crypto(1);
+        let (svc, posts) = recording_service();
+        let payment = crate::PaymentBuilder::new()
+            .add_destination(&invoice, None)
+            .build();
+
+        svc.add_payment(&payment, None).await.unwrap();
+
+        let posted = posts.lock().unwrap();
+        assert_eq!(
+            posted[0].destinations[0].r#type,
+            Some(DestinationType::SparkInvoice)
+        );
+        assert_eq!(posted[0].destinations[0].value, lookup);
+    }
+
+    #[tokio::test]
+    async fn add_payment_spark_address_cannot_be_encrypted() {
+        let (svc, posts) = recording_service();
+        let payment = crate::PaymentBuilder::new()
+            .add_destination(SPARK_ADDRESS, Some(DestinationType::SparkInvoice))
+            .build();
+
+        let err = svc.add_payment(&payment, None).await.unwrap_err();
+        assert!(matches!(
+            err,
+            BrantaError::UnsupportedDestinationType(name) if name == "spark_invoice"
+        ));
+        assert!(posts.lock().unwrap().is_empty());
+        assert_eq!(payment.destinations[0].value, SPARK_ADDRESS);
+    }
+
+    fn encrypted_spark(invoice: &str) -> Destination {
+        let key = to_normalized_hash(&invoice.to_lowercase());
+        Destination {
+            value: encrypt(&invoice.to_lowercase(), &key, true).unwrap(),
+            is_primary: true,
+            is_encrypted: true,
+            r#type: Some(DestinationType::SparkInvoice),
+            id: Some("dest-1".into()),
+            encrypted_dek: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_posted_spark_invoice_matches_in_either_case() {
+        let (invoice, _secret, lookup) = spark_crypto(0);
+        let spark = Destination {
+            value: lookup,
+            is_primary: true,
+            is_encrypted: true,
+            r#type: Some(DestinationType::SparkInvoice),
+            id: Some("dest-1".into()),
+            encrypted_dek: None,
+        };
+        for scanned in [invoice.clone(), invoice.to_ascii_uppercase()] {
+            let svc = service(ScriptedClient::payments(vec![Payment {
+                destinations: vec![spark.clone()],
+                ..Payment::default()
+            }]));
+            let result = svc.verify(&scanned, None).await.unwrap();
+            assert_eq!(result.status, VerifyStatus::Match, "{scanned}");
+            assert_eq!(result.matched_destinations.len(), 1);
+            assert_eq!(
+                result.matched_destinations[0].r#type,
+                Some(DestinationType::SparkInvoice)
+            );
+            assert_eq!(result.matched_destinations[0].value, invoice.to_lowercase());
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_a_different_spark_invoice_is_unknown() {
+        let (invoice, _secret, _lookup) = spark_crypto(0);
+        let svc = service(ScriptedClient::payments(vec![Payment {
+            destinations: vec![encrypted_spark(&invoice)],
+            ..Payment::default()
+        }]));
+        let altered = format!(
+            "{}{}",
+            &invoice[..invoice.len() - 1],
+            if invoice.ends_with('q') { 'p' } else { 'q' }
+        );
+        let result = svc.verify(&altered, None).await.unwrap();
+        assert_eq!(result.status, VerifyStatus::Unknown);
+    }
+
+    #[tokio::test]
+    async fn verify_spark_address_and_uri_are_unknown_without_a_lookup() {
+        let (invoice, _secret, _lookup) = spark_crypto(0);
+        let svc = service(ScriptedClient::incomplete());
+        for input in [
+            SPARK_ADDRESS.to_string(),
+            format!("spark:{invoice}"),
+            format!("bitcoin:?spark={invoice}"),
+        ] {
+            let result = svc.verify(&input, None).await.unwrap();
+            assert_eq!(result.status, VerifyStatus::Unknown, "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn spark_invoice_hit_without_a_decrypting_destination_is_unknown() {
+        let invoice = format!("spark1{}", "q".repeat(100));
+        let other = format!("spark1{}", "p".repeat(100));
+        let svc = service(ScriptedClient::payments(vec![
+            bolt11_payment("lnbc10testinvoice", "lnbc10testinvoice"),
+            Payment {
+                destinations: vec![encrypted_spark(&other)],
+                ..Payment::default()
+            },
+        ]));
+        let result = svc.verify(&invoice, None).await.unwrap();
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert!(result.payments.is_empty());
+        assert!(result.matched_destinations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn spark_invoice_in_value_format_params_binds_with_the_address() {
+        let invoice = format!("spark1{}", "q".repeat(100));
+        let spark = encrypted_spark(&invoice);
+        let btc = encrypted_bitcoin(ADDRESS, SECRET, "zk-btc");
+        let ciphertext = btc.value.clone();
+        for key in ["lightning", "ark", "sp", "silent_payment"] {
+            let svc = service(ScriptedClient::payments(vec![Payment {
+                destinations: vec![btc.clone(), spark.clone()],
+                ..Payment::default()
+            }]));
+            let qr = format!(
+                "bitcoin:{ADDRESS}?{key}={invoice}&branta_id={ciphertext}&branta_secret={SECRET}"
+            );
+            let result = svc.verify(&qr, None).await.unwrap();
+            assert_eq!(result.status, VerifyStatus::Match, "{key}");
+            assert_eq!(result.matched_destinations.len(), 2, "{key}");
+            assert_eq!(
+                result.matched_destinations[1].r#type,
+                Some(DestinationType::SparkInvoice),
+                "{key}"
+            );
+            assert_eq!(result.matched_destinations[1].value, invoice, "{key}");
+        }
+
+        let bare = service(ScriptedClient::payments(vec![Payment {
+            destinations: vec![spark.clone()],
+            ..Payment::default()
+        }]));
+        let result = bare
+            .verify(&format!("lightning:{invoice}"), None)
+            .await
+            .unwrap();
+        assert_eq!(result.status, VerifyStatus::Match);
+        assert_eq!(
+            result.matched_destinations[0].r#type,
+            Some(DestinationType::SparkInvoice)
+        );
+        assert_eq!(result.matched_destinations[0].value, invoice);
+    }
+
+    #[tokio::test]
+    async fn spark_param_on_a_bitcoin_uri_is_not_bound() {
+        let invoice = format!("spark1{}", "q".repeat(100));
+        let btc = encrypted_bitcoin(ADDRESS, SECRET, "zk-btc");
+        let ciphertext = btc.value.clone();
+        let svc = service(ScriptedClient::payments(vec![Payment {
+            destinations: vec![btc],
+            ..Payment::default()
+        }]));
+        let qr = format!(
+            "bitcoin:{ADDRESS}?spark={invoice}&branta_id={ciphertext}&branta_secret={SECRET}"
+        );
+        let result = svc.verify(&qr, None).await.unwrap();
+        assert_eq!(result.status, VerifyStatus::Match);
+        assert_eq!(result.matched_destinations.len(), 1);
+        assert_eq!(
+            result.matched_destinations[0].r#type,
+            Some(DestinationType::BitcoinAddress)
+        );
+        assert_eq!(result.matched_destinations[0].value, ADDRESS);
     }
 }

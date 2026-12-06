@@ -8,12 +8,13 @@ use branta::{
 
 #[test]
 fn consumer_types_are_reachable() {
-    // Nineteen DestinationType variants; usdc_ton stays deferred.
+    // Twenty DestinationType variants; usdc_ton stays deferred.
     let all = [
         DestinationType::BitcoinAddress,
         DestinationType::Bolt11,
         DestinationType::ArkAddress,
         DestinationType::SilentPayment,
+        DestinationType::SparkInvoice,
         DestinationType::UsdtPolygon,
         DestinationType::UsdcPolygon,
         DestinationType::UsdtEthereum,
@@ -30,7 +31,7 @@ fn consumer_types_are_reachable() {
         DestinationType::UsdcArbitrum,
         DestinationType::EthEthereum,
     ];
-    assert_eq!(all.len(), 19);
+    assert_eq!(all.len(), 20);
     assert_eq!(
         serde_json::to_string(&DestinationType::UsdtBase).unwrap(),
         "\"usdt_base\""

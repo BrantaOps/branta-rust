@@ -7,7 +7,7 @@ use percent_encoding::percent_decode_str;
 use crate::enums::{
     evm_token_type, solana_token_type, ton_token_type, tron_token_type, DestinationType,
 };
-use crate::extensions::{derived_key_type, is_ark, is_bolt11, is_silent_payment};
+use crate::extensions::{derived_key_type, is_ark, is_bolt11, is_silent_payment, is_spark_invoice};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct QrDestination {
@@ -180,6 +180,9 @@ pub(crate) fn detect_plain_text_type(value: &str) -> Option<DestinationType> {
     }
     if is_silent_payment(value) {
         return Some(DestinationType::SilentPayment);
+    }
+    if is_spark_invoice(value) {
+        return Some(DestinationType::SparkInvoice);
     }
     let lower = value.to_ascii_lowercase();
     if value.starts_with('1')
@@ -1510,5 +1513,71 @@ mod tests {
         assert!(!parser.destinations[0].secret_key);
         assert!(parser.expected_secret_key_types.is_empty());
         assert!(!parser.is_on_chain_zk());
+    }
+
+    /// Shared by every Branta SDK. Each SDK keeps a copy and must agree on every vector.
+    const SPARK_INVOICES: &str = include_str!("../../tests/fixtures/spark-invoices.json");
+
+    #[test]
+    fn spark_invoice_fixture_parse_vectors() {
+        let fixture: serde_json::Value = serde_json::from_str(SPARK_INVOICES).unwrap();
+        let parse = fixture["parse"].as_array().unwrap();
+        assert_eq!(parse.len(), 22);
+        for vector in parse {
+            let name = vector["name"].as_str().unwrap();
+            let parser = QrParser::new(vector["input"].as_str().unwrap());
+            let expected_type = match vector["type"].as_str() {
+                Some("spark_invoice") => Some(DestinationType::SparkInvoice),
+                None => None,
+                Some(other) => panic!("{name}: unexpected type {other}"),
+            };
+            assert_eq!(parser.destinations.len(), 1, "{name}");
+            assert_eq!(
+                parser.destination(),
+                Some(vector["value"].as_str().unwrap()),
+                "{name}"
+            );
+            assert_eq!(parser.destinations[0].r#type, expected_type, "{name}");
+            assert!(parser.expected_secret_key_types.is_empty(), "{name}");
+            assert!(!parser.destinations[0].secret_key, "{name}");
+            assert!(!parser.is_on_chain_zk(), "{name}");
+            assert!(!parser.has_unverifiable_instruction, "{name}");
+        }
+    }
+
+    #[test]
+    fn spark_invoice_in_a_value_format_param_is_spark_invoice() {
+        let invoice = format!("spark1{}", "q".repeat(100));
+        for key in ["lightning", "ark", "sp", "silent_payment"] {
+            let parser = QrParser::new(&format!("bitcoin:bc1qmerchant?{key}={invoice}"));
+            let spark = parser
+                .destinations
+                .iter()
+                .find(|destination| destination.value == invoice)
+                .unwrap_or_else(|| panic!("{key}"));
+            assert_eq!(spark.r#type, Some(DestinationType::SparkInvoice), "{key}");
+            assert!(!parser.has_unverifiable_instruction, "{key}");
+        }
+
+        let scheme = QrParser::new(&format!("lightning:{invoice}"));
+        assert_eq!(scheme.destination(), Some(invoice.as_str()));
+        assert!(scheme.destinations[0].r#type.is_none());
+        assert_eq!(
+            derived_key_type(scheme.destination().unwrap()),
+            Some(DestinationType::SparkInvoice)
+        );
+        assert!(!scheme.has_unverifiable_instruction);
+        assert!(scheme.expected_secret_key_types.is_empty());
+
+        let ignored = QrParser::new(&format!("bitcoin:?spark={invoice}"));
+        assert!(ignored
+            .destinations
+            .iter()
+            .all(|destination| destination.value != invoice));
+        assert!(ignored
+            .destinations
+            .iter()
+            .all(|destination| destination.r#type != Some(DestinationType::SparkInvoice)));
+        assert!(!ignored.has_unverifiable_instruction);
     }
 }

@@ -214,4 +214,31 @@ mod tests {
         );
         assert_eq!(decrypt(expected, key).unwrap(), "lnbc10u1ptestinvoice");
     }
+
+    /// Shared by every Branta SDK. The crypto vectors pin the derived key and the deterministic ciphertext.
+    const SPARK_INVOICES: &str = include_str!("../../tests/fixtures/spark-invoices.json");
+
+    #[test]
+    fn spark_invoice_derived_key_vectors_match_every_sdk() {
+        use crate::extensions::to_normalized_hash;
+        let fixture: serde_json::Value = serde_json::from_str(SPARK_INVOICES).unwrap();
+        let crypto = fixture["crypto"].as_array().unwrap();
+        assert_eq!(crypto.len(), 2);
+        for vector in crypto {
+            let name = vector["name"].as_str().unwrap();
+            let invoice = vector["invoice"].as_str().unwrap();
+            let secret = vector["secret"].as_str().unwrap();
+            let lookup = vector["lookupValue"].as_str().unwrap();
+            let lowered = invoice.to_lowercase();
+
+            assert_eq!(to_normalized_hash(invoice), secret, "{name}");
+            assert_eq!(
+                to_normalized_hash(&invoice.to_uppercase()),
+                secret,
+                "{name}"
+            );
+            assert_eq!(encrypt(&lowered, secret, true).unwrap(), lookup, "{name}");
+            assert_eq!(decrypt(lookup, secret).unwrap(), lowered, "{name}");
+        }
+    }
 }
