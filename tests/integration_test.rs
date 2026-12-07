@@ -305,6 +305,89 @@ async fn staging_example_qr_codes() {
     .await;
 }
 
+// The docs example expires 2027-12-06. A Spark address is only an identity key, so it is never looked up.
+const STAGING_SPARK_INVOICE: &str = "spark1pgssynwnuajy2r67vwxc9uur5zx5l6rnpx2k6mkk5nzdmxx35fve2u5gzf2ssqgjzqq6yjrrzlq8q54wj53nhqakktjz5r2ev4kxcmmhypmk7unvvssr5psgelzd9kqxrg5q5gpjqmynkf9y6x82r8g2ngsnyp9093l8ffk3d36ntnzax0k2ftg7egfqgqta0pqp5sqvrjekqrz3wket4dtskkx6dh6cqea7zmqhnej0yfn9ja0ak3cnh4cct87xns376p3ecu86tulkzd2yp5d25mmwvvzk44m790nrkfvpvwrd8jv";
+const STAGING_SPARK_ADDRESS: &str =
+    "spark1pgssyuuuhnrrdjswal5c3s3rafw9w3y5dd4cjy3duxlf7hjzkp0rqx6dj6mrhu";
+
+#[tokio::test]
+async fn staging_spark_invoice() {
+    if skip_integration() {
+        return;
+    }
+    let svc = service(BrantaEnvironment::Staging);
+    let result = svc.verify(STAGING_SPARK_INVOICE, None).await.unwrap();
+    assert_eq!(result.status, VerifyStatus::Match);
+    assert_eq!(result.matched_destinations.len(), 1);
+    assert_eq!(
+        result.matched_destinations[0].r#type,
+        Some(DestinationType::SparkInvoice)
+    );
+    assert_eq!(result.matched_destinations[0].value, STAGING_SPARK_INVOICE);
+
+    let upper = svc
+        .verify(&STAGING_SPARK_INVOICE.to_ascii_uppercase(), None)
+        .await
+        .unwrap();
+    assert_eq!(upper.status, VerifyStatus::Match);
+
+    let address = svc.verify(STAGING_SPARK_ADDRESS, None).await.unwrap();
+    assert_eq!(address.status, VerifyStatus::Unknown);
+}
+
+/// Long enough to be an invoice, with only Bech32 characters. `b`, `i`, `o`, and `1` are not in the set.
+fn spark_round_trip_invoice(tag: char) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let body: String = format!("{nanos:x}")
+        .chars()
+        .map(|c| match c {
+            'b' | 'i' | 'o' | '1' => 'q',
+            other => other,
+        })
+        .collect();
+    format!("spark1{}{body}{tag}", "q".repeat(100))
+}
+
+#[tokio::test]
+async fn staging_spark_round_trip() {
+    if skip_write() {
+        return;
+    }
+    let svc = service(BrantaEnvironment::Staging);
+    let invoice = spark_round_trip_invoice('q');
+    let added = svc
+        .add_payment(
+            &payment_for(&[(&invoice, DestinationType::SparkInvoice)]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        added.payment.destinations[0].r#type,
+        Some(DestinationType::SparkInvoice)
+    );
+    assert_ne!(added.payment.destinations[0].value, invoice);
+
+    let matched = svc.verify(&invoice, None).await.unwrap();
+    assert_eq!(matched.status, VerifyStatus::Match);
+    assert_eq!(matched.matched_destinations.len(), 1);
+    assert_eq!(
+        matched.matched_destinations[0].r#type,
+        Some(DestinationType::SparkInvoice)
+    );
+    assert_eq!(
+        matched.matched_destinations[0].value.to_lowercase(),
+        invoice.to_lowercase()
+    );
+
+    let other = spark_round_trip_invoice('p');
+    let miss = svc.verify(&other, None).await.unwrap();
+    assert_eq!(miss.status, VerifyStatus::Unknown);
+}
+
 /// One EVM stablecoin rail: chain id plus token contract select the destination type.
 struct EvmRail {
     name: &'static str,
