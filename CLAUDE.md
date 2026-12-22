@@ -17,7 +17,7 @@ Invariants that break silently. Check them before you change `verify` or `addPay
 - `tests/fixtures/native-eth-uris.json` is the native ETH URI vector list shared by every Branta SDK. Change a vector in all of them together.
 - `tests/fixtures/spark-invoices.json` is the Spark invoice list shared by every Branta SDK: parse vectors (what is and is not an invoice) and the derived-key vector (secret and ciphertext). Change a vector in all of them together.
 - `tests/fixtures/brand-lookups.json` is the shared-key brand lookup list shared by every Branta SDK: the raw GET body and what `verify` must expose. Change a case in all of them together.
-- Keep parity with every 4.x Branta SDK. A public method added or changed here is mirrored in each of them.
+- Keep parity with every 5.x Branta SDK. A public method added or changed here is mirrored in each of them.
 
 ## Rust specifics
 
@@ -27,9 +27,11 @@ Invariants that break silently. Check them before you change `verify` or `addPay
 - `verify` parses first. Multi-value payloads go through `QrParser` whether they came from a scan or a paste.
 - `DestinationType` is only what `add_payment` accepts. There is no `usdc_ton`. It waits on a named TON USDC jetton master.
 - `BrantaApiOptions` is the constructor argument and the per-call override. A missing environment uses staging. `hmac_secret` signs `POST /v2/payments` for platforms with Require HMAC on and is not deprecated. For parent platforms, a shared `api_key` plus `set_brand` replaces the deprecated per-client HMAC flow.
-- `set_brand` is the method and the wire field is `brand` (`{name, logo_url, logo_light_url}`). `set_child_platform` and `Payment.child_platform` stay only as deprecated aliases: the method delegates to `set_brand`, and `child_platform` is never sent. The effective brand is `brand`, else `child_platform`. A parsed payload accepts either key (`brand` wins) and mirrors it into both fields. Internal code must not call the deprecated names.
+- `set_brand` is the method and the wire field is `brand` (`{name, logo_url, logo_light_url}`). `set_child_platform`, `Payment.child_platform`, and `effective_brand` were removed in 5.0. Only `brand` is read and sent. Parsing ignores `child_platform`.
+- Hosts: production `https://api.branta.pro`, staging `https://api.staging.branta.pro`, localhost `http://localhost:3000`. An unset environment is staging.
+- A prefixed key (`branta_live_` Production, `branta_staging_` Staging, `branta_dev_` Localhost) that does not match the environment makes `add_payment` return `BrantaError::ApiKeyWrongEnvironment` (`reason()` is `api_key_wrong_environment`), and `is_api_key_valid` return `Ok(false)`, before any request. Unprefixed keys are not checked. The message never contains the key. `verify` uses no key.
 - Crypto output must match every sibling SDK byte for byte. The test vector is on the Encryption page. See `src/v2/encryption.rs`.
-- Default HTTP timeout is 30s. No retry logic.
+- Default HTTP timeout is 30s. `BrantaApiOptions::timeout` sets it from the constructor options (`None` or zero means 30s). A lookup that times out is `Incomplete`. A post that times out is `BrantaError::Transport`. No retry logic.
 - Do not reintroduce `PrivacyMode`, `BrantaClientOptions`, `BrantaServerBaseUrl`, or `set_zk`.
 
 ## Crate layout

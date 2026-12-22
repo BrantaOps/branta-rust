@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-22
+
+### Changed
+- **Breaking:** `BrantaEnvironment::url()` hosts. Production is `https://api.branta.pro` and staging is `https://api.staging.branta.pro`. They were `https://guardrail.branta.pro` and `https://staging.guardrail.branta.pro`. Localhost is unchanged. An unset environment is still staging.
+- **Breaking:** an API key issued for one environment is rejected in another, before any request. A key is `branta_live_…` (Production), `branta_staging_…` (Staging), or `branta_dev_…` (Localhost). If the prefix does not match the environment, `add_payment` returns `BrantaError::ApiKeyWrongEnvironment` (reason `api_key_wrong_environment`), and `is_api_key_valid` returns `Ok(false)`. The message never contains the key. A key with no prefix, issued before prefixes existed, is not checked. `verify` sends no key and is unchanged.
+- **Breaking:** `BrantaApiOptions` and `BrantaError` gain a field and a variant. Code that builds `BrantaApiOptions` with a struct literal and no `..` rest, or that matches `BrantaError` exhaustively, needs an update.
+
+### Added
+- `BrantaError::ApiKeyWrongEnvironment { key_environment, environment }`, `BrantaError::reason()` (`Some("api_key_wrong_environment")` for it, otherwise `None`), and the constant `REASON_API_KEY_WRONG_ENVIRONMENT`.
+- `BrantaApiOptions::timeout: Option<Duration>`, the wall-clock limit for each HTTP call. `None` or zero means 30 seconds (`DEFAULT_TIMEOUT`, and `BrantaApiOptions::effective_timeout()`). A lookup that times out is `Incomplete`. A post that times out returns `BrantaError::Transport`. It is read from the constructor options only.
+
+### Removed
+- `Payment.child_platform` and `PaymentBuilder::set_child_platform`. Use `brand` and `set_brand`. The SDK ignores `child_platform` in a response.
+
+### Upgrading from 4.x
+- Use a key that matches the environment, or change the environment. Match on `BrantaError::ApiKeyWrongEnvironment`, or call `error.reason()`, to tell this apart from other failures.
+- Replace `set_child_platform(..)` with `set_brand(..)`, and `payment.child_platform` with `payment.brand`.
+- Stop pinning the old `guardrail.branta.pro` hosts. Set `environment` and the SDK picks the host.
+- Build options with `BrantaApiOptions::new(env)` or add `..Default::default()` to a struct literal.
+
 ## [4.8.0] - 2026-12-07
 
 ### Added

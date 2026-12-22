@@ -65,7 +65,7 @@ fn consumer_types_are_reachable() {
     assert_eq!(VerifyStatus::Match.as_str(), "match");
     assert_eq!(
         BrantaEnvironment::Staging.url(),
-        "https://staging.guardrail.branta.pro"
+        "https://api.staging.branta.pro"
     );
 
     let mut options = BrantaApiOptions::new(BrantaEnvironment::Localhost);
@@ -150,25 +150,38 @@ fn family_helpers_are_not_reexported_from_lib() {
 }
 
 #[test]
-#[allow(deprecated)]
-fn deprecated_child_platform_names_still_work() {
-    let old = PaymentBuilder::new()
-        .set_child_platform("Acme", None, None)
-        .build();
-    assert_eq!(old.brand.as_ref().unwrap().name.as_deref(), Some("Acme"));
-
-    let literal = Payment {
-        child_platform: Some(Platform {
-            name: Some("Acme".into()),
-            ..Platform::default()
-        }),
-        ..Payment::default()
-    };
-    let json = serde_json::to_value(&literal).unwrap();
-    assert_eq!(json["brand"]["name"], "Acme");
-    assert!(json.get("child_platform").is_none());
-
+fn child_platform_is_gone_in_5() {
     let parsed: Payment = serde_json::from_str(r#"{"child_platform":{"name":"Acme"}}"#).unwrap();
-    assert_eq!(parsed.brand.as_ref().unwrap().name.as_deref(), Some("Acme"));
-    assert_eq!(parsed.child_platform, parsed.brand);
+    assert!(parsed.brand.is_none());
+
+    let json = serde_json::to_value(Payment::default()).unwrap();
+    assert!(json.get("child_platform").is_none());
+    assert!(json.get("brand").is_none());
+}
+
+#[test]
+fn error_reason_and_timeout_are_public() {
+    use branta::REASON_API_KEY_WRONG_ENVIRONMENT;
+    use std::time::Duration;
+
+    assert_eq!(
+        REASON_API_KEY_WRONG_ENVIRONMENT,
+        "api_key_wrong_environment"
+    );
+    let error = BrantaError::ApiKeyWrongEnvironment {
+        key_environment: BrantaEnvironment::Production,
+        environment: BrantaEnvironment::Staging,
+    };
+    assert_eq!(error.reason(), Some("api_key_wrong_environment"));
+    assert_eq!(BrantaError::Unauthorized.reason(), None);
+
+    let options = BrantaApiOptions {
+        timeout: Some(Duration::from_secs(5)),
+        ..BrantaApiOptions::new(BrantaEnvironment::Production)
+    };
+    assert_eq!(options.effective_timeout(), Duration::from_secs(5));
+    assert_eq!(
+        BrantaApiOptions::default().effective_timeout(),
+        branta::DEFAULT_TIMEOUT
+    );
 }

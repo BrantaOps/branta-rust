@@ -1156,7 +1156,7 @@ async fn staging_brand_with_a_logo_is_the_main_card_with_branta_as_the_parent() 
         .platform_logo_url
         .as_deref()
         .unwrap()
-        .starts_with("https://staging.guardrail.branta.pro/"));
+        .starts_with("https://api.staging.branta.pro/"));
     assert!(payment.platform_logo_light_url.is_none());
     assert_eq!(
         payment.parent_platform.unwrap().name.as_deref(),
