@@ -17,9 +17,18 @@ impl BrantaEnvironment {
     /// The base URL for this environment, with no trailing slash.
     pub fn url(self) -> &'static str {
         match self {
-            Self::Staging => "https://staging.guardrail.branta.pro",
-            Self::Production => "https://guardrail.branta.pro",
+            Self::Staging => "https://api.staging.branta.pro",
+            Self::Production => "https://api.branta.pro",
             Self::Localhost => "http://localhost:3000",
+        }
+    }
+
+    /// `Production`, `Staging`, `Localhost`: the names every Branta SDK uses in messages.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Staging => "Staging",
+            Self::Production => "Production",
+            Self::Localhost => "Localhost",
         }
     }
 }
@@ -255,11 +264,11 @@ mod tests {
     fn base_urls_match_reference() {
         assert_eq!(
             BrantaEnvironment::Staging.url(),
-            "https://staging.guardrail.branta.pro"
+            "https://api.staging.branta.pro"
         );
         assert_eq!(
             BrantaEnvironment::Production.url(),
-            "https://guardrail.branta.pro"
+            "https://api.branta.pro"
         );
         assert_eq!(BrantaEnvironment::Localhost.url(), "http://localhost:3000");
     }

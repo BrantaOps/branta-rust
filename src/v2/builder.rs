@@ -73,17 +73,6 @@ impl PaymentBuilder {
         self
     }
 
-    /// Deprecated name for [`PaymentBuilder::set_brand`]. It writes `brand`.
-    #[deprecated(since = "4.5.0", note = "Use set_brand")]
-    pub fn set_child_platform(
-        self,
-        name: impl Into<String>,
-        logo_url: Option<String>,
-        logo_light_url: Option<String>,
-    ) -> Self {
-        self.set_brand(name, logo_url, logo_light_url)
-    }
-
     pub fn build(self) -> Payment {
         self.payment
     }
@@ -181,24 +170,6 @@ mod tests {
         let json = serde_json::to_value(&payment).unwrap();
         assert_eq!(json["brand"]["name"], "Acme");
         assert!(json.get("child_platform").is_none());
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn set_child_platform_delegates_to_set_brand() {
-        let logo = Some("https://example.com/logo.png".to_string());
-        let light = Some("https://example.com/logo-light.png".to_string());
-        let old = PaymentBuilder::new()
-            .set_child_platform("Acme", logo.clone(), light.clone())
-            .build();
-        let new = PaymentBuilder::new().set_brand("Acme", logo, light).build();
-        assert_eq!(old, new);
-        assert!(old.brand.is_some());
-        assert!(old.child_platform.is_none());
-        assert_eq!(
-            serde_json::to_value(&old).unwrap(),
-            serde_json::to_value(&new).unwrap()
-        );
     }
 
     #[test]

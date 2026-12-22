@@ -325,7 +325,6 @@ impl BrantaService {
         options: Option<&BrantaApiOptions>,
     ) -> Result<AddPaymentResult, BrantaError> {
         let mut submitted = payment.clone();
-        submitted.normalize_brand();
         fold_description_into_metadata(&mut submitted);
 
         let mut dek = String::new();
@@ -937,7 +936,7 @@ mod tests {
         assert!(result.matched_destinations.is_empty());
         assert!(result
             .verify_url
-            .starts_with("https://staging.guardrail.branta.pro/v2/verify/bc1qmerchant"));
+            .starts_with("https://api.staging.branta.pro/v2/verify/bc1qmerchant"));
         assert!(!result.verify_url.contains('#'));
     }
 
@@ -1151,7 +1150,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(deprecated)]
     async fn add_payment_posts_brand_and_leaves_caller_payment_unchanged() {
         let (svc, posts) = recording_service();
         let payment = crate::PaymentBuilder::new()
@@ -1163,7 +1161,6 @@ mod tests {
 
         assert_eq!(payment, before);
         assert_eq!(payment.destinations[0].value, "bc1qexample");
-        assert!(payment.child_platform.is_none());
 
         let posted = posts.lock().unwrap()[0].clone();
         assert_eq!(posted.brand.as_ref().unwrap().name.as_deref(), Some("Acme"));
@@ -1173,60 +1170,6 @@ mod tests {
         assert_eq!(
             result.payment.brand.as_ref().unwrap().name.as_deref(),
             Some("Acme")
-        );
-    }
-
-    #[tokio::test]
-    #[allow(deprecated)]
-    async fn add_payment_normalizes_old_child_platform_into_brand_on_the_copy() {
-        let (svc, posts) = recording_service();
-        let payment = Payment {
-            child_platform: Some(crate::Platform {
-                name: Some("Old".into()),
-                ..crate::Platform::default()
-            }),
-            ..crate::PaymentBuilder::new()
-                .add_destination("bc1qexample", Some(DestinationType::BitcoinAddress))
-                .build()
-        };
-        let before = payment.clone();
-        let result = svc.add_payment(&payment, None).await.unwrap();
-
-        // The caller's Payment keeps exactly the old-style shape.
-        assert_eq!(payment, before);
-        assert!(payment.brand.is_none());
-
-        let posted = posts.lock().unwrap()[0].clone();
-        assert_eq!(posted.brand.as_ref().unwrap().name.as_deref(), Some("Old"));
-        assert_eq!(posted.brand, posted.child_platform);
-        let json = serde_json::to_value(&posted).unwrap();
-        assert_eq!(json["brand"]["name"], "Old");
-        assert!(json.get("child_platform").is_none());
-        assert_eq!(result.payment.brand, posted.brand);
-    }
-
-    #[tokio::test]
-    #[allow(deprecated)]
-    async fn add_payment_prefers_brand_when_both_are_set() {
-        let (svc, posts) = recording_service();
-        let named = |name: &str| crate::Platform {
-            name: Some(name.into()),
-            ..crate::Platform::default()
-        };
-        let payment = Payment {
-            brand: Some(named("New")),
-            child_platform: Some(named("Old")),
-            ..crate::PaymentBuilder::new()
-                .add_destination("bc1qexample", Some(DestinationType::BitcoinAddress))
-                .build()
-        };
-        svc.add_payment(&payment, None).await.unwrap();
-        let posted = posts.lock().unwrap()[0].clone();
-        assert_eq!(posted.brand.as_ref().unwrap().name.as_deref(), Some("New"));
-        assert_eq!(posted.child_platform, posted.brand);
-        assert_eq!(
-            payment.child_platform.as_ref().unwrap().name.as_deref(),
-            Some("Old")
         );
     }
 
@@ -2554,10 +2497,6 @@ mod tests {
 
             // A lookup carries the brand as the platform, never as a separate brand.
             assert!(payment.brand.is_none(), "{name}");
-            #[allow(deprecated)]
-            {
-                assert!(payment.child_platform.is_none(), "{name}");
-            }
             assert_eq!(result.matched_destinations.len(), 1, "{name}");
             assert_eq!(
                 result.matched_destinations[0].value, "bc1qgw3dzmhnyvcswc9r0v0z0ajtp8ulm4nuyeahwr",

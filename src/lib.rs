@@ -11,7 +11,7 @@ mod options;
 mod v2;
 
 pub use enums::{BrantaEnvironment, DestinationType, VerifyStatus};
-pub use error::BrantaError;
+pub use error::{BrantaError, REASON_API_KEY_WRONG_ENVIRONMENT};
 pub use models::{AddPaymentResult, Destination, Payment, Platform, VerifyResult};
-pub use options::BrantaApiOptions;
+pub use options::{BrantaApiOptions, DEFAULT_TIMEOUT};
 pub use v2::{BrantaService, PaymentBuilder};

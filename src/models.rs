@@ -128,9 +128,7 @@ fn is_zero(value: &i32) -> bool {
 /// `parent_platform` is set by the server and is never sent on a POST.
 ///
 /// `brand` is the payee a shared-key platform tags a payment with. It is the only brand field
-/// sent on the wire. `child_platform` is the deprecated old name: it is never serialized. The
-/// effective brand is `brand` if set, otherwise `child_platform`. A parsed payload fills `brand`
-/// from `brand` or `child_platform` (`brand` wins) and mirrors it into `child_platform`.
+/// sent or read. A `child_platform` key in a response is ignored.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Payment {
     pub description: Option<String>,
@@ -143,28 +141,10 @@ pub struct Payment {
     pub platform_logo_light_url: Option<String>,
     pub parent_platform: Option<Platform>,
     pub brand: Option<Platform>,
-    /// Deprecated: use [`Payment::brand`]. Never sent on the wire.
-    #[deprecated(note = "Use brand")]
-    pub child_platform: Option<Platform>,
     pub is_metadata_decrypted: bool,
 }
 
-#[allow(deprecated)]
-impl Payment {
-    /// `brand` if set, otherwise the deprecated `child_platform`.
-    pub(crate) fn effective_brand(&self) -> Option<&Platform> {
-        self.brand.as_ref().or(self.child_platform.as_ref())
-    }
-
-    /// Writes the effective brand into both `brand` and the deprecated `child_platform`.
-    pub(crate) fn normalize_brand(&mut self) {
-        let brand = self.effective_brand().cloned();
-        self.brand = brand.clone();
-        self.child_platform = brand;
-    }
-}
-
-/// Borrowed wire shape of a POST body. It never carries `child_platform`.
+/// Borrowed wire shape of a POST body.
 #[derive(Serialize)]
 struct PaymentWire<'a> {
     destinations: &'a [Destination],
@@ -194,13 +174,13 @@ impl Serialize for Payment {
             platform: &self.platform,
             platform_logo_url: &self.platform_logo_url,
             platform_logo_light_url: &self.platform_logo_light_url,
-            brand: self.effective_brand(),
+            brand: self.brand.as_ref(),
         }
         .serialize(serializer)
     }
 }
 
-/// Parsed shape of a payment payload: accepts both `brand` and `child_platform`.
+/// Parsed shape of a payment payload. Keys it does not name, such as `child_platform`, are ignored.
 #[derive(Deserialize)]
 struct PaymentRaw {
     #[serde(default)]
@@ -221,15 +201,11 @@ struct PaymentRaw {
     parent_platform: Option<Platform>,
     #[serde(default)]
     brand: Option<Platform>,
-    #[serde(default)]
-    child_platform: Option<Platform>,
 }
 
-#[allow(deprecated)]
 impl<'de> Deserialize<'de> for Payment {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = PaymentRaw::deserialize(deserializer)?;
-        let brand = raw.brand.or(raw.child_platform);
         Ok(Payment {
             description: None,
             destinations: raw.destinations,
@@ -240,8 +216,7 @@ impl<'de> Deserialize<'de> for Payment {
             platform_logo_url: raw.platform_logo_url,
             platform_logo_light_url: raw.platform_logo_light_url,
             parent_platform: raw.parent_platform,
-            brand: brand.clone(),
-            child_platform: brand,
+            brand: raw.brand,
             is_metadata_decrypted: false,
         })
     }
@@ -381,68 +356,34 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn deprecated_child_platform_alone_serializes_as_brand() {
-        let payment = Payment {
-            child_platform: Some(platform("Old")),
-            ..Payment::default()
-        };
-        let json = serde_json::to_value(&payment).unwrap();
-        assert_eq!(json["brand"]["name"], "Old");
-        assert_eq!(json["brand"]["logo_url"], "https://example.com/Old.png");
-        assert!(json.get("child_platform").is_none());
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn brand_wins_over_child_platform_on_serialize() {
-        let payment = Payment {
-            brand: Some(platform("New")),
-            child_platform: Some(platform("Old")),
-            ..Payment::default()
-        };
-        let json = serde_json::to_value(&payment).unwrap();
-        assert_eq!(json["brand"]["name"], "New");
-        assert!(json.get("child_platform").is_none());
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn parses_brand_and_mirrors_into_child_platform() {
+    fn parses_brand() {
         let payment: Payment =
-            serde_json::from_str(r#"{"brand":{"name":"New","logo_url":"https://x/y.png"}}"#)
+            serde_json::from_str(r#"{"brand":{"name":"New","logo_url":"https://x/l.png"}}"#)
                 .unwrap();
-        assert_eq!(payment.brand.as_ref().unwrap().name.as_deref(), Some("New"));
-        assert_eq!(payment.brand, payment.child_platform);
+        let brand = payment.brand.as_ref().unwrap();
+        assert_eq!(brand.name.as_deref(), Some("New"));
+        assert_eq!(brand.logo_url.as_deref(), Some("https://x/l.png"));
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn parses_child_platform_into_brand_and_keeps_old_field() {
+    fn child_platform_removed_in_5_is_ignored() {
         let payment: Payment =
             serde_json::from_str(r#"{"child_platform":{"name":"Old"}}"#).unwrap();
-        assert_eq!(payment.brand.as_ref().unwrap().name.as_deref(), Some("Old"));
-        assert_eq!(payment.brand, payment.child_platform);
+        assert!(payment.brand.is_none());
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn parsing_both_prefers_brand() {
+    fn brand_is_used_when_child_platform_is_also_present() {
         let payment: Payment =
             serde_json::from_str(r#"{"child_platform":{"name":"Old"},"brand":{"name":"New"}}"#)
                 .unwrap();
         assert_eq!(payment.brand.as_ref().unwrap().name.as_deref(), Some("New"));
-        assert_eq!(
-            payment.child_platform.as_ref().unwrap().name.as_deref(),
-            Some("New")
-        );
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn null_brand_falls_back_to_child_platform() {
+    fn null_brand_stays_none_even_with_child_platform() {
         let payment: Payment =
             serde_json::from_str(r#"{"brand":null,"child_platform":{"name":"Old"}}"#).unwrap();
-        assert_eq!(payment.brand.as_ref().unwrap().name.as_deref(), Some("Old"));
+        assert!(payment.brand.is_none());
     }
 }

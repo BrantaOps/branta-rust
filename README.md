@@ -68,6 +68,39 @@ let payment = PaymentBuilder::new()
     .build();
 ```
 
+### API key and environment
+
+A key starts with the environment that issued it: `branta_live_` (Production), `branta_staging_` (Staging), `branta_dev_` (Localhost). If it does not match `environment`, `add_payment` returns an error before sending anything, and `is_api_key_valid` returns `Ok(false)`.
+
+```rust
+match service.add_payment(&payment, None).await {
+    Err(error) if error.reason() == Some("api_key_wrong_environment") => {
+        // "This API key was issued for Production but the SDK is set to Staging. ..."
+    }
+    other => { /* … */ }
+}
+```
+
+A key with no prefix is not checked. An unset `environment` is staging.
+
+### Timeout
+
+Each HTTP call times out after 30 seconds. Set another limit on the constructor options:
+
+```rust
+let mut options = BrantaApiOptions::new(BrantaEnvironment::Production);
+options.timeout = Some(std::time::Duration::from_secs(10));
+let service = BrantaService::new(options);
+```
+
+A lookup that times out is `Incomplete`. A post that times out returns `BrantaError::Transport`.
+
+### Upgrading from 4.x
+
+- Use a key that matches the environment.
+- Replace `set_child_platform` with `set_brand`, and `payment.child_platform` with `payment.brand`.
+- Hosts are now `api.branta.pro` and `api.staging.branta.pro`. Set `environment` and do not hard-code a host.
+
 ### HMAC signing
 
 Create a Secret in Guardrail and set it as `hmac_secret`. The service signs each `add_payment`. Keep it server-side. See [HMAC signing](https://developer.branta.pro/setup/receive/hmac-signing).

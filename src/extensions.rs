@@ -4,7 +4,7 @@ use indexmap::IndexMap;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use sha2::{Digest, Sha256};
 
-use crate::enums::DestinationType;
+use crate::enums::{BrantaEnvironment, DestinationType};
 
 /// encodeURIComponent's safe set: ALPHA / DIGIT / "-" / "_" / "." / "!" / "~" / "*" / "'" / "(" / ")".
 const FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -17,6 +17,22 @@ const FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'\'')
     .remove(b'(')
     .remove(b')');
+
+// Keys are issued as <prefix><64 hex>. The prefix names the environment that issued the key. Keys
+// issued before prefixes existed have none, and are not checked.
+const API_KEY_PREFIXES: [(&str, BrantaEnvironment); 3] = [
+    ("branta_live_", BrantaEnvironment::Production),
+    ("branta_staging_", BrantaEnvironment::Staging),
+    ("branta_dev_", BrantaEnvironment::Localhost),
+];
+
+/// The environment a key was issued for, or `None` for a key with no recognized prefix.
+pub(crate) fn api_key_environment(api_key: &str) -> Option<BrantaEnvironment> {
+    API_KEY_PREFIXES
+        .iter()
+        .find(|(prefix, _)| api_key.starts_with(prefix))
+        .map(|(_, environment)| *environment)
+}
 
 pub(crate) fn is_bolt11(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();

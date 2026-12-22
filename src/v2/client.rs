@@ -6,14 +6,13 @@
 //! now checks every payment, and every logo-bearing field, as of the 2026-09 logo-URL validation
 //! hardening -- see `CLAUDE.md`.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use sha2::Sha256;
 
 use crate::error::BrantaError;
+use crate::extensions::api_key_environment;
 use crate::models::Payment;
 use crate::options::BrantaApiOptions;
 
@@ -68,11 +67,11 @@ pub(crate) struct BrantaClient {
 }
 
 impl BrantaClient {
-    /// Constructs a client with a 30s HTTP timeout so hung networks become
-    /// [`BrantaError::Incomplete`] on verify.
+    /// Constructs a client with an HTTP timeout (30s unless `default_options.timeout` is set)
+    /// so hung networks become [`BrantaError::Incomplete`] on verify.
     pub fn new(default_options: BrantaApiOptions) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(default_options.effective_timeout())
             .build()
             .expect("reqwest client with timeout");
         Self {
@@ -112,6 +111,24 @@ impl BrantaClient {
         self.default_options
             .get_api_key(options)
             .ok_or(BrantaError::Unauthorized)
+    }
+
+    /// Fails when `api_key` was issued for an environment other than the one this call goes to.
+    fn check_api_key_environment(
+        &self,
+        api_key: &str,
+        options: Option<&BrantaApiOptions>,
+    ) -> Result<(), BrantaError> {
+        let environment = self.default_options.get_environment(options);
+        match api_key_environment(api_key) {
+            Some(key_environment) if key_environment != environment => {
+                Err(BrantaError::ApiKeyWrongEnvironment {
+                    key_environment,
+                    environment,
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     fn hmac_headers(
@@ -180,14 +197,13 @@ impl BrantaClient {
                 "parent_platform.logo_light_url",
             )?;
             check(
-                payment
-                    .effective_brand()
-                    .and_then(|p| p.logo_url.as_deref()),
+                payment.brand.as_ref().and_then(|p| p.logo_url.as_deref()),
                 "brand.logo_url",
             )?;
             check(
                 payment
-                    .effective_brand()
+                    .brand
+                    .as_ref()
                     .and_then(|p| p.logo_light_url.as_deref()),
                 "brand.logo_light_url",
             )?;
@@ -261,6 +277,7 @@ impl BrantaClientTrait for BrantaClient {
     ) -> Result<Option<Payment>, BrantaError> {
         let base_url = self.base_url(options);
         let api_key = self.resolve_api_key(options)?;
+        self.check_api_key_environment(api_key, options)?;
         let json = serde_json::to_string(&payment)?;
 
         let mut request = self
@@ -298,6 +315,10 @@ impl BrantaClientTrait for BrantaClient {
     ) -> Result<bool, BrantaError> {
         let base_url = self.base_url(options);
         let api_key = self.resolve_api_key(options)?;
+        // A key issued for another environment is not valid here. Skip the request.
+        if self.check_api_key_environment(api_key, options).is_err() {
+            return Ok(false);
+        }
 
         let response = self
             .http
@@ -315,6 +336,7 @@ mod tests {
     use super::*;
     use crate::enums::BrantaEnvironment;
     use crate::models::Platform;
+    use std::time::Duration;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -532,7 +554,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_payments_catches_mismatched_logo_in_raw_child_platform_payload() {
+    async fn get_payments_ignores_child_platform_removed_in_5() {
         let server = MockServer::start().await;
         let body = serde_json::json!([
             { "child_platform": { "logo_url": "https://evil.example.com/logo.png" } }
@@ -543,8 +565,9 @@ mod tests {
             .await;
 
         let client = client_for(&server);
-        let result = client.get_payments("value", None).await;
-        assert!(matches!(result, Err(BrantaError::LogoUrlDomainMismatch(_))));
+        let payments = client.get_payments("value", None).await.unwrap();
+        assert_eq!(payments.len(), 1);
+        assert!(payments[0].brand.is_none());
     }
 
     #[tokio::test]
@@ -564,7 +587,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(deprecated)]
     async fn post_payment_body_sends_brand_and_never_child_platform() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -581,10 +603,10 @@ mod tests {
                 );
                 assert!(body.get("child_platform").is_none());
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "child_platform": { "name": "Acme" }
+                    "brand": { "name": "Acme" }
                 }))
             })
-            .expect(2)
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -606,13 +628,6 @@ mod tests {
             response.brand.as_ref().unwrap().name.as_deref(),
             Some("Acme")
         );
-        assert_eq!(response.brand, response.child_platform);
-
-        let via_old = Payment {
-            child_platform: Some(platform),
-            ..Default::default()
-        };
-        client.post_payment(via_old, None).await.unwrap();
     }
 
     #[tokio::test]
@@ -626,7 +641,6 @@ mod tests {
                 "platform_logo_url": matching_logo,
                 "platform_logo_light_url": matching_logo_light,
                 "parent_platform": { "logo_url": matching_logo, "logo_light_url": matching_logo_light },
-                "child_platform": { "logo_url": matching_logo, "logo_light_url": matching_logo_light },
             },
             {
                 "brand": { "logo_url": matching_logo, "logo_light_url": matching_logo_light },
@@ -859,5 +873,263 @@ mod tests {
         let client = client_for(&server);
         let result = client.is_api_key_valid(None).await;
         assert!(matches!(result, Err(BrantaError::Unauthorized)));
+    }
+
+    const HEX: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+
+    fn key(prefix: &str) -> String {
+        format!("{prefix}{HEX}")
+    }
+
+    fn keyed_client(
+        server: &MockServer,
+        environment: Option<BrantaEnvironment>,
+        api_key: &str,
+    ) -> BrantaClient {
+        let opts = BrantaApiOptions {
+            environment,
+            api_key: Some(api_key.to_string()),
+            ..Default::default()
+        };
+        BrantaClient::new(opts).with_base_url_override(server.uri())
+    }
+
+    async fn no_requests(server: &MockServer) {
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn api_key_prefix_names_the_environment() {
+        assert_eq!(
+            api_key_environment(&key("branta_live_")),
+            Some(BrantaEnvironment::Production)
+        );
+        assert_eq!(
+            api_key_environment(&key("branta_staging_")),
+            Some(BrantaEnvironment::Staging)
+        );
+        assert_eq!(
+            api_key_environment(&key("branta_dev_")),
+            Some(BrantaEnvironment::Localhost)
+        );
+        assert_eq!(api_key_environment(HEX), None);
+        assert_eq!(api_key_environment(""), None);
+    }
+
+    #[tokio::test]
+    async fn post_payment_sends_when_key_matches_environment() {
+        for (environment, prefix) in [
+            (BrantaEnvironment::Production, "branta_live_"),
+            (BrantaEnvironment::Staging, "branta_staging_"),
+            (BrantaEnvironment::Localhost, "branta_dev_"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v2/payments"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = keyed_client(&server, Some(environment), &key(prefix));
+            client
+                .post_payment(Payment::default(), None)
+                .await
+                .unwrap_or_else(|e| panic!("{environment:?}: {e}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn post_payment_wrong_environment_errors_before_any_request() {
+        let server = MockServer::start().await;
+        let live = key("branta_live_");
+        let client = keyed_client(&server, Some(BrantaEnvironment::Staging), &live);
+        let error = client
+            .post_payment(Payment::default(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BrantaError::ApiKeyWrongEnvironment {
+                key_environment: BrantaEnvironment::Production,
+                environment: BrantaEnvironment::Staging,
+            }
+        ));
+        assert_eq!(error.reason(), Some("api_key_wrong_environment"));
+        assert!(!error.to_string().contains(&live));
+        assert!(!error.to_string().contains(HEX));
+        no_requests(&server).await;
+    }
+
+    #[tokio::test]
+    async fn unset_environment_is_staging_for_the_check() {
+        let server = MockServer::start().await;
+        let client = keyed_client(&server, None, &key("branta_live_"));
+        let error = client
+            .post_payment(Payment::default(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.reason(), Some("api_key_wrong_environment"));
+        no_requests(&server).await;
+
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let staging = keyed_client(&server, None, &key("branta_staging_"));
+        staging
+            .post_payment(Payment::default(), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_call_environment_override_is_checked() {
+        let server = MockServer::start().await;
+        let client = keyed_client(
+            &server,
+            Some(BrantaEnvironment::Production),
+            &key("branta_live_"),
+        );
+        let over = BrantaApiOptions::new(BrantaEnvironment::Localhost);
+        let error = client
+            .post_payment(Payment::default(), Some(&over))
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("issued for Production but the SDK is set to Localhost"));
+        no_requests(&server).await;
+    }
+
+    #[tokio::test]
+    async fn unprefixed_key_is_not_checked() {
+        for environment in [
+            BrantaEnvironment::Production,
+            BrantaEnvironment::Staging,
+            BrantaEnvironment::Localhost,
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = keyed_client(&server, Some(environment), HEX);
+            client.post_payment(Payment::default(), None).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn is_api_key_valid_is_false_without_a_request_on_mismatch() {
+        let server = MockServer::start().await;
+        let client = keyed_client(
+            &server,
+            Some(BrantaEnvironment::Production),
+            &key("branta_staging_"),
+        );
+        assert!(!client.is_api_key_valid(None).await.unwrap());
+        no_requests(&server).await;
+    }
+
+    #[tokio::test]
+    async fn is_api_key_valid_requests_when_key_matches() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/api-keys/health-check"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = keyed_client(
+            &server,
+            Some(BrantaEnvironment::Production),
+            &key("branta_live_"),
+        );
+        assert!(client.is_api_key_valid(None).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn missing_key_is_still_unauthorized() {
+        let server = MockServer::start().await;
+        let client = client_for(&server);
+        let error = client
+            .post_payment(Payment::default(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BrantaError::Unauthorized));
+        assert_eq!(error.reason(), None);
+        no_requests(&server).await;
+    }
+
+    #[tokio::test]
+    async fn get_payments_needs_no_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = BrantaClient::new(BrantaApiOptions::new(BrantaEnvironment::Production))
+            .with_base_url_override(server.uri());
+        assert!(client.get_payments("value", None).await.unwrap().is_empty());
+    }
+
+    fn slow_server_options() -> BrantaApiOptions {
+        BrantaApiOptions {
+            timeout: Some(Duration::from_millis(50)),
+            api_key: Some("legacy".to_string()),
+            ..options()
+        }
+    }
+
+    async fn slow_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([]))
+                    .set_delay(Duration::from_millis(800)),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn timeout_option_makes_a_lookup_incomplete() {
+        let server = slow_server().await;
+        let client = BrantaClient::new(slow_server_options()).with_base_url_override(server.uri());
+        let started = std::time::Instant::now();
+        let result = client.get_payments("value", None).await;
+        assert!(matches!(result, Err(BrantaError::Incomplete)));
+        assert!(started.elapsed() < Duration::from_millis(700));
+    }
+
+    #[tokio::test]
+    async fn timeout_option_makes_a_post_fail() {
+        let server = slow_server().await;
+        let client = BrantaClient::new(slow_server_options()).with_base_url_override(server.uri());
+        let result = client.post_payment(Payment::default(), None).await;
+        assert!(matches!(result, Err(BrantaError::Transport(_))));
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_uses_the_default() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([]))
+                    .set_delay(Duration::from_millis(150)),
+            )
+            .mount(&server)
+            .await;
+        let opts = BrantaApiOptions {
+            timeout: Some(Duration::ZERO),
+            ..options()
+        };
+        let client = BrantaClient::new(opts).with_base_url_override(server.uri());
+        assert!(client.get_payments("value", None).await.unwrap().is_empty());
     }
 }
