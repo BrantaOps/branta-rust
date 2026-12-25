@@ -34,7 +34,11 @@ async fn check(environment: BrantaEnvironment, qr: &str, status: VerifyStatus) {
     }
     let result = service(environment).verify(qr, None).await.unwrap();
     assert_eq!(result.status, status);
-    assert!(!result.verify_url.is_empty());
+    // Every `unknown` example is readable text with nothing encrypted to link.
+    assert_eq!(
+        result.verify_url.is_empty(),
+        status == VerifyStatus::Unknown
+    );
     if status == VerifyStatus::Match {
         assert!(!result.payments.is_empty());
         assert!(!result.matched_destinations.is_empty());

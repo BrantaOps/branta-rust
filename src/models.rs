@@ -227,6 +227,7 @@ impl<'de> Deserialize<'de> for Payment {
 pub struct VerifyResult {
     pub status: VerifyStatus,
     pub payments: Vec<Payment>,
+    /// Empty when there is nothing encrypted to link, such as for a raw on-chain address.
     pub verify_url: String,
     /// Decrypted rails that bound the scan on `Match` (the token is on `type`).
     pub matched_destinations: Vec<Destination>,
