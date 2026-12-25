@@ -166,26 +166,17 @@ impl BrantaService {
         options: Option<&BrantaApiOptions>,
     ) -> Result<VerifyResult, BrantaError> {
         let parser = QrParser::new(input);
-        let lookup = self.scanned_lookup(&parser);
         match self.verify_parsed(&parser, options).await {
             Ok(result) => Ok(result),
             Err(LookupFail::Tampered) => Ok(status_only(
                 VerifyStatus::Tampered,
-                self.build_verify_url(options, &lookup, &IndexMap::new()),
+                self.unresolved_verify_url(&parser, options).await,
             )),
             Err(LookupFail::Incomplete) => Ok(status_only(
                 VerifyStatus::Incomplete,
-                self.build_verify_url(options, &lookup, &IndexMap::new()),
+                self.unresolved_verify_url(&parser, options).await,
             )),
             Err(LookupFail::Other(err)) => Err(err),
-        }
-    }
-
-    fn scanned_lookup(&self, parser: &QrParser) -> String {
-        if parser.on_chain_encryption_text.is_empty() {
-            parser.destination().unwrap_or("").to_string()
-        } else {
-            parser.on_chain_encryption_text.clone()
         }
     }
 
@@ -195,12 +186,11 @@ impl BrantaService {
         options: Option<&BrantaApiOptions>,
     ) -> Result<VerifyResult, LookupFail> {
         let expected_on_chain = uniform_on_chain_address(parser)?;
-        let lookup = self.scanned_lookup(parser);
 
         if parser.has_unverifiable_instruction {
             return Ok(status_only(
                 VerifyStatus::Unknown,
-                self.build_verify_url(options, &lookup, &IndexMap::new()),
+                self.unresolved_verify_url(parser, options).await,
             ));
         }
 
@@ -214,7 +204,7 @@ impl BrantaService {
             if expected_on_chain.is_none() && additional.is_empty() {
                 return Ok(status_only(
                     VerifyStatus::Unknown,
-                    self.build_verify_url(options, &lookup, &IndexMap::new()),
+                    self.unresolved_verify_url(parser, options).await,
                 ));
             }
             let (payments, verify_url) = self
@@ -234,7 +224,7 @@ impl BrantaService {
         if derived_key_type(destination).is_none() {
             return Ok(status_only(
                 VerifyStatus::Unknown,
-                self.build_verify_url(options, destination, &IndexMap::new()),
+                self.unresolved_verify_url(parser, options).await,
             ));
         }
 
@@ -294,8 +284,7 @@ impl BrantaService {
     ) -> Result<(Vec<Payment>, String), LookupFail> {
         let normalized = destination_value.to_lowercase();
         let lookup_value = self
-            .aes
-            .encrypt(&normalized, &to_normalized_hash(&normalized), true)
+            .derived_lookup_value(&normalized)
             .await
             .map_err(LookupFail::Other)?;
 
@@ -316,6 +305,40 @@ impl BrantaService {
             }
         }
         Ok((bound, self.build_verify_url(options, &lookup_value, &keys)))
+    }
+
+    /// The value a derived-key destination is looked up by. `normalized` is the lowercased destination.
+    async fn derived_lookup_value(&self, normalized: &str) -> Result<String, BrantaError> {
+        self.aes
+            .encrypt(normalized, &to_normalized_hash(normalized), true)
+            .await
+    }
+
+    /// The link for a result that did not come back from a lookup. It carries `branta_id` or an
+    /// encrypted value, never a readable destination, because opening the link sends its path to
+    /// Branta. Empty when there is neither.
+    async fn unresolved_verify_url(
+        &self,
+        parser: &QrParser,
+        options: Option<&BrantaApiOptions>,
+    ) -> String {
+        if !parser.on_chain_encryption_text.is_empty() {
+            return self.build_verify_url(
+                options,
+                &parser.on_chain_encryption_text,
+                &IndexMap::new(),
+            );
+        }
+
+        let destination = parser.destination().unwrap_or("");
+        if derived_key_type(destination).is_none() {
+            return String::new();
+        }
+        // If encryption fails, a missing link is better than a readable one, and the status stands.
+        self.derived_lookup_value(&destination.to_lowercase())
+            .await
+            .map(|value| self.build_verify_url(options, &value, &IndexMap::new()))
+            .unwrap_or_default()
     }
 
     /// Encrypts a copy of `payment` and posts that copy.
@@ -645,7 +668,7 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Mutex;
 
-    use super::super::encryption::encrypt;
+    use super::super::encryption::{encrypt, MockAesEncryptionTrait};
     use crate::enums::{
         EvmTokenRail, SolanaTokenRail, TonTokenRail, TronTokenRail, EVM_TOKEN_RAILS,
         SOLANA_TOKEN_RAILS, TON_TOKEN_RAILS, TRON_TOKEN_RAILS,
@@ -934,10 +957,104 @@ mod tests {
         assert_eq!(result.status, VerifyStatus::Unknown);
         assert!(result.payments.is_empty());
         assert!(result.matched_destinations.is_empty());
-        assert!(result
-            .verify_url
-            .starts_with("https://api.staging.branta.pro/v2/verify/bc1qmerchant"));
-        assert!(!result.verify_url.contains('#'));
+        assert_eq!(result.verify_url, "");
+    }
+
+    /// The link a derived-key destination resolves to: the encrypted value, never the readable one.
+    fn encrypted_link(destination: &str) -> String {
+        let normalized = destination.to_lowercase();
+        let value = encrypt(&normalized, &to_normalized_hash(&normalized), true).unwrap();
+        format!(
+            "https://api.staging.branta.pro/v2/verify/{}",
+            utf8_percent_encode(&value, PATH_SEGMENT)
+        )
+    }
+
+    #[tokio::test]
+    async fn readable_values_have_no_verify_url() {
+        for input in [
+            "bc1qexample",
+            "bitcoin:bc1qexample",
+            "0x1111111111111111111111111111111111111111",
+            "not a payment",
+        ] {
+            let result = service(ScriptedClient::incomplete())
+                .verify(input, None)
+                .await
+                .unwrap();
+            assert_eq!(result.status, VerifyStatus::Unknown, "{input}");
+            assert_eq!(result.verify_url, "", "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unresolved_result_links_branta_id_before_the_destination() {
+        for input in [
+            "bitcoin:bc1qexample?branta_id=abc%2Bdef",
+            "lightning:lnbc10realinvoice?lno=lno1qqq&branta_id=abc%2Bdef",
+        ] {
+            let result = service(ScriptedClient::incomplete())
+                .verify(input, None)
+                .await
+                .unwrap();
+            assert_eq!(result.status, VerifyStatus::Unknown, "{input}");
+            assert_eq!(
+                result.verify_url, "https://api.staging.branta.pro/v2/verify/abc%2Bdef",
+                "{input}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_derived_key_lookup_links_the_encrypted_value() {
+        let spark = format!("spark1{}", "q".repeat(100));
+        for destination in [
+            "lnbc10realinvoice",
+            "ark1qexample",
+            "sp1qexample",
+            spark.as_str(),
+        ] {
+            let result = service(ScriptedClient::incomplete())
+                .verify(&destination.to_ascii_uppercase(), None)
+                .await
+                .unwrap();
+            assert_eq!(result.status, VerifyStatus::Incomplete, "{destination}");
+            assert_eq!(
+                result.verify_url,
+                encrypted_link(destination),
+                "{destination}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unverifiable_instruction_with_an_invoice_links_the_encrypted_value() {
+        let result = service(ScriptedClient::incomplete())
+            .verify("lightning:LNBC10RealInvoice?lno=lno1qqq", None)
+            .await
+            .unwrap();
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert_eq!(result.verify_url, encrypted_link("lnbc10realinvoice"));
+    }
+
+    #[tokio::test]
+    async fn encryption_failure_leaves_the_verify_url_empty() {
+        let mut aes = MockAesEncryptionTrait::new();
+        aes.expect_encrypt()
+            .times(1)
+            .returning(|_, _, _| Err(BrantaError::EncryptionFailed("unavailable".into())));
+        let svc = BrantaService::with_deps(
+            BrantaApiOptions::new(BrantaEnvironment::Staging),
+            Box::new(ScriptedClient::incomplete()),
+            Box::new(aes),
+            Box::new(FixedSecret),
+        );
+        let result = svc
+            .verify("lightning:lnbc10realinvoice?lno=lno1qqq", None)
+            .await
+            .unwrap();
+        assert_eq!(result.status, VerifyStatus::Unknown);
+        assert_eq!(result.verify_url, "");
     }
 
     #[tokio::test]
@@ -964,7 +1081,7 @@ mod tests {
         assert_eq!(result.status, VerifyStatus::Tampered);
         assert!(result.payments.is_empty());
         assert!(result.matched_destinations.is_empty());
-        assert!(!result.verify_url.contains('#'));
+        assert_eq!(result.verify_url, encrypted_link(scanned));
     }
 
     #[tokio::test]
@@ -972,7 +1089,7 @@ mod tests {
         let svc = service(ScriptedClient::incomplete());
         let result = svc.verify("lnbc10realinvoice", None).await.unwrap();
         assert_eq!(result.status, VerifyStatus::Incomplete);
-        assert!(!result.verify_url.contains('#'));
+        assert_eq!(result.verify_url, encrypted_link("lnbc10realinvoice"));
     }
 
     #[tokio::test]
